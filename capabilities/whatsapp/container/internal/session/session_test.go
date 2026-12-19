@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -124,6 +125,9 @@ func failCode(err error) string {
 }
 
 var ctx = context.Background()
+
+// isGone reports whether a call ended with "the link is gone".
+func isGone(err error) bool { _, ok := contract.AsGone(err); return ok }
 
 // ------------------------------------------------- listener and items
 
@@ -539,13 +543,14 @@ func TestStoppedLinkEndsListenersAndIsNeverRetried(t *testing.T) {
 		reason  link.StopReason
 		wipes   bool
 		mention string
+		told    string // the reason in the server's words
 	}{
-		{link.LoggedOut, true, "removed"},
-		{link.PhoneGone, true, "phone"},
-		{link.Banned, true, "banned"},
-		{link.TempBanned, false, "temporarily banned"},
-		{link.Replaced, false, "Another program"},
-		{link.Outdated, false, "update"},
+		{link.LoggedOut, true, "removed", contract.GoneRemoved},
+		{link.PhoneGone, true, "phone", contract.GoneLoggedOut},
+		{link.Banned, true, "banned", contract.GoneBanned},
+		{link.TempBanned, false, "temporarily banned", contract.GoneTempBanned},
+		{link.Replaced, false, "Another program", contract.GoneOther},
+		{link.Outdated, false, "update", contract.GoneOther},
 	}
 	for _, c := range cases {
 		t.Run(string(c.reason), func(t *testing.T) {
@@ -574,7 +579,7 @@ func TestStoppedLinkEndsListenersAndIsNeverRetried(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("the listener did not end")
 			}
-			if !contract.IsNeedsConnecting(err) || !strings.Contains(err.Error(), c.mention) {
+			if g, ok := contract.AsGone(err); !ok || g.Reason != c.told || !strings.Contains(g.Text.EN, c.mention) || g.Text.DE == "" {
 				t.Fatalf("the listener ended with %v", err)
 			}
 
@@ -600,7 +605,7 @@ func TestStoppedLinkEndsListenersAndIsNeverRetried(t *testing.T) {
 				"describe": func() error { _, err := w.s.DescribeChat(ctx, anna); return err },
 			}
 			for name, call := range calls {
-				if err := call(); !contract.IsNeedsConnecting(err) {
+				if err := call(); !isGone(err) {
 					t.Errorf("%s after %s: %v", name, c.reason, err)
 				}
 			}
@@ -610,8 +615,7 @@ func TestStoppedLinkEndsListenersAndIsNeverRetried(t *testing.T) {
 			if w.fake.Stats().Connects != connects || len(w.fake.Stats().Sent) != 0 {
 				t.Errorf("WhatsApp was contacted after %s: %d connects, %d sends", c.reason, w.fake.Stats().Connects-connects, len(w.fake.Stats().Sent))
 			}
-			status := w.s.LinkStatus()["connect"].(contract.ConnectStep)
-			if status.State != contract.StateFailed || status.Reason != string(c.reason) || status.Message == "" {
+			if status := connect(t, w, contract.ActionPoll); status.State != contract.StateFailed || !strings.Contains(status.Reason.EN, c.mention) {
 				t.Errorf("status: %+v", status)
 			}
 			msgs, _ := w.st.Messages(anna, time.Time{}, 10)
@@ -625,7 +629,7 @@ func TestStoppedLinkEndsListenersAndIsNeverRetried(t *testing.T) {
 			// The state survives a restart of the container.
 			w.st.Close()
 			w.open()
-			if err := w.s.Watch(ctx, rules.SignalMessage, "", rec.send); !contract.IsNeedsConnecting(err) {
+			if err := w.s.Watch(ctx, rules.SignalMessage, "", rec.send); !isGone(err) {
 				t.Errorf("after a restart: %v", err)
 			}
 			if w.fake.Stats().Connects != connects {
@@ -640,12 +644,21 @@ func TestTemporaryBanIsOnlyTakenUpAgainByThePerson(t *testing.T) {
 	until := w.clock.now().Add(6 * time.Hour)
 	w.fake.Emit(link.EvStopped{Reason: link.TempBanned, Until: until})
 
-	if _, err := w.s.LinkStart(ctx, "+49 170 0000000", true); failCode(err) != "temp_banned" || !strings.Contains(err.Error(), contract.Time(until)) {
-		t.Fatalf("linking during the ban: %v", err)
+	// While the ban runs the server is told when it ends: a pause, and
+	// nothing for the person to do.
+	_, err := w.s.ListChats(ctx, 10)
+	if g, ok := contract.AsGone(err); !ok || g.Reason != contract.GoneTempBanned || !g.Until.Equal(until) {
+		t.Fatalf("during the ban: %v", err)
+	}
+	if s := connect(t, w, contract.ActionStart); s.State != contract.StateFailed || *s.Retry || !strings.Contains(s.Reason.EN, contract.Time(until)) {
+		t.Fatalf("linking during the ban: %+v", s)
 	}
 	w.clock.add(7 * time.Hour)
 	w.s.Tick(w.clock.now())
-	if _, err := w.s.ListChats(ctx, 10); !contract.IsNeedsConnecting(err) {
+	// Once it is over the skill does not go on by itself: the person is
+	// asked to link again.
+	_, err = w.s.ListChats(ctx, 10)
+	if g, ok := contract.AsGone(err); !ok || g.Reason != contract.GoneTempBanned || !g.Until.IsZero() {
 		t.Fatalf("after the ban ran out the skill went on by itself: %v", err)
 	}
 	if w.fake.Stats().Connects != 0 || len(w.fake.Stats().PairCalls) != 0 {
@@ -653,12 +666,8 @@ func TestTemporaryBanIsOnlyTakenUpAgainByThePerson(t *testing.T) {
 	}
 	// The person asks: the link that is still there is taken up again,
 	// without a new code.
-	res, err := w.s.LinkStart(ctx, "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if step := res["connect"].(contract.ConnectStep); step.State != contract.StateConnected {
-		t.Fatalf("step: %+v", step)
+	if s := connect(t, w, contract.ActionStart); s.State != contract.StateDone || s.Account != "+491700000000" {
+		t.Fatalf("step: %+v", s)
 	}
 	if w.fake.Stats().Connects != 1 || len(w.fake.Stats().PairCalls) != 0 {
 		t.Errorf("connects %d, codes %d", w.fake.Stats().Connects, len(w.fake.Stats().PairCalls))
@@ -676,54 +685,123 @@ func unlinked(t *testing.T) *world {
 	return w
 }
 
-func step(t *testing.T, res map[string]any, err error) contract.ConnectStep {
+// connect calls the connect tool the way the server does and returns the
+// step, after checking that the server would take it.
+func connect(t *testing.T, w *world, action string, phone ...string) contract.Step {
 	t.Helper()
+	call := contract.ConnectCall{Action: action, Attempt: "attempt-1", Values: map[string]string{}}
+	if len(phone) > 0 {
+		call.Values["phone"] = phone[0]
+	}
+	res, err := w.s.Link(ctx, call)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("%s: %v", action, err)
 	}
-	return res["connect"].(contract.ConnectStep)
+	s, ok := res.(contract.Step)
+	if !ok {
+		t.Fatalf("%s answered %T, not a step", action, res)
+	}
+	checkStep(t, s)
+	return s
 }
 
-// askCode asks for a code with the notice accepted.
-func askCode(t *testing.T, w *world, phone string) contract.ConnectStep {
+// checkStep holds a step against the limits the server reads it with.
+func checkStep(t *testing.T, s contract.Step) {
 	t.Helper()
-	res, err := w.s.LinkStart(ctx, phone, true)
-	return step(t, res, err)
+	long := func(w *contract.Words, max int) bool {
+		return w != nil && (len([]rune(w.EN)) > max || len([]rune(w.DE)) > max || w.EN == "" || w.DE == "")
+	}
+	if long(s.Title, 120) || long(s.Text, 2000) || long(s.Reason, 2000) {
+		t.Errorf("a text of the step is empty in one language or longer than the server shows: %+v", s)
+	}
+	switch s.State {
+	case contract.StateInput:
+		if len(s.Fields) < 1 || len(s.Fields) > 8 {
+			t.Errorf("an input step has 1 to 8 fields: %+v", s)
+		}
+		for _, f := range s.Fields {
+			if f.Name == "" || f.Label == nil || long(f.Label, 80) || long(f.Hint, 300) {
+				t.Errorf("field: %+v", f)
+			}
+		}
+	case contract.StateShow:
+		if s.Code == "" || len(s.Code) > 64 || s.PollAfterS < 1 || s.PollAfterS > 30 {
+			t.Errorf("show step: %+v", s)
+		}
+		if _, err := time.Parse(time.RFC3339, s.ExpiresAt); err != nil {
+			t.Errorf("expires_at: %q", s.ExpiresAt)
+		}
+	case contract.StateDone:
+		if s.Account == "" || len(s.Account) > 120 {
+			t.Errorf("done without an account: %+v", s)
+		}
+	case contract.StateFailed:
+		if s.Reason == nil || s.Retry == nil {
+			t.Errorf("failed without a reason: %+v", s)
+		}
+	default:
+		t.Errorf("unknown state %q", s.State)
+	}
 }
 
-func TestLinkingNeedsTheNotice(t *testing.T) {
+// askCode starts an attempt and submits the number.
+func askCode(t *testing.T, w *world, phone string) contract.Step {
+	t.Helper()
+	return connect(t, w, contract.ActionSubmit, phone)
+}
+
+func TestLinkingShowsTheNoticeBeforeAnythingElse(t *testing.T) {
 	w := unlinked(t)
-	st := w.s.LinkStatus()["connect"].(contract.ConnectStep)
-	if st.State != contract.StateNotConnected {
-		t.Fatalf("status: %+v", st)
+	s := connect(t, w, contract.ActionStart)
+	if s.State != contract.StateInput || len(s.Fields) != 1 || s.Fields[0].Name != "phone" || s.Fields[0].Type != "phone" || !s.Fields[0].Required {
+		t.Fatalf("first step: %+v", s)
 	}
-	for _, must := range []string{"not an official", "terms", "ban", "encryption key", "AI model", "Linked devices", "Chrome (Linux)"} {
-		if !strings.Contains(st.Message, must) {
+	for _, must := range []string{"not an official", "terms", "ban", "encryption key", "AI model", "Linked devices", "Chrome (Linux)", "you accept"} {
+		if !strings.Contains(s.Text.EN, must) {
 			t.Errorf("the notice does not mention %q", must)
 		}
 	}
-	_, err := w.s.LinkStart(ctx, "+49 170 1234567", false)
-	if failCode(err) != "notice_required" || !strings.Contains(err.Error(), "Chrome (Linux)") {
-		t.Fatalf("linking without the notice: %v", err)
+	for _, must := range []string{"keine offizielle", "Nutzungsbedingungen", "sperren", "Schlüssel", "KI-Modell", "Verknüpfte Geräte", "Chrome (Linux)", "einverstanden"} {
+		if !strings.Contains(s.Text.DE, must) {
+			t.Errorf("the German notice does not mention %q", must)
+		}
 	}
 	if len(w.fake.Stats().PairCalls) != 0 || w.fake.Stats().Connects != 0 {
-		t.Fatal("WhatsApp was contacted before the notice was accepted")
+		t.Fatal("WhatsApp was contacted before the number was submitted under the notice")
 	}
-	if _, err := w.s.LinkStart(ctx, "0170 1234567", true); failCode(err) != "phone_invalid" {
-		t.Fatalf("national number: %v", err)
+	if w.st.Meta(metaNoticeAt) != "" {
+		t.Fatal("the notice counts as accepted before anything was submitted")
+	}
+	// A number without its country code: the same step again, saying why.
+	s = connect(t, w, contract.ActionSubmit, "0170 1234567")
+	if s.State != contract.StateInput || !strings.HasPrefix(s.Text.EN, "That is not a phone number") || !strings.Contains(s.Text.EN, "not an official") {
+		t.Fatalf("national number: %+v", s)
 	}
 	if len(w.fake.Stats().PairCalls) != 0 {
 		t.Fatal("WhatsApp was asked for a code for an invalid number")
+	}
+	if s = askCode(t, w, "+49 170 1234567"); s.State != contract.StateShow {
+		t.Fatalf("after the number: %+v", s)
+	}
+	if w.st.Meta(metaNoticeAt) == "" {
+		t.Error("when the notice was accepted is not kept")
+	}
+	// An action the server does not have is the only error.
+	if _, err := w.s.Link(ctx, contract.ConnectCall{Action: "approve"}); failCode(err) != "unknown_action" {
+		t.Errorf("unknown action: %v", err)
 	}
 }
 
 func TestPairingCodeExpiryAndFreshCode(t *testing.T) {
 	w := unlinked(t)
-	w.fake.Set(func(f *linktest.Fake) { f.Codes = []string{"AAAA-1111", "BBBB-2222", "CCCC-3333", "DDDD-4444"} })
+	w.fake.Set(func(f *linktest.Fake) {
+		f.Codes = []string{"AAAA-1111", "BBBB-2222", "CCCC-3333", "DDDD-4444", "EEEE-5555", "FFFF-6666"}
+	})
+	connect(t, w, contract.ActionStart)
 	start := w.clock.now()
 
 	s := askCode(t, w, "+49 170 1234567")
-	if s.State != contract.StateShowCode || s.Code != "AAAA-1111" || s.DeviceName != "Chrome (Linux)" {
+	if s.State != contract.StateShow || s.Code != "AAAA-1111" || !s.CanRefresh || !strings.Contains(s.Text.EN, "Chrome (Linux)") {
 		t.Fatalf("first step: %+v", s)
 	}
 	if s.ExpiresAt != contract.Time(start.Add(160*time.Second)) {
@@ -733,22 +811,28 @@ func TestPairingCodeExpiryAndFreshCode(t *testing.T) {
 		t.Errorf("code asked with %q: a standard browser name is required", got)
 	}
 
-	// Asked again with time left: the same code, no new request.
+	// Polled while nothing changed: the same step, and WhatsApp is not
+	// asked.
 	w.clock.add(60 * time.Second)
-	s = askCode(t, w, "+49 170 1234567")
-	if s.Code != "AAAA-1111" || len(w.fake.Stats().PairCalls) != 1 {
-		t.Fatalf("with 100 s left: %+v, %d requests", s, len(w.fake.Stats().PairCalls))
+	connects := w.fake.Stats().Connects
+	for i := 0; i < 30; i++ {
+		if again := connect(t, w, contract.ActionPoll); !reflect.DeepEqual(again, s) {
+			t.Fatalf("poll changed the step: %+v", again)
+		}
 	}
-	if st := w.s.LinkStatus()["connect"].(contract.ConnectStep); st.State != contract.StateShowCode || st.Code != "AAAA-1111" {
-		t.Fatalf("status: %+v", st)
+	if len(w.fake.Stats().PairCalls) != 1 || w.fake.Stats().Connects != connects {
+		t.Fatalf("polling contacted WhatsApp: %d requests", len(w.fake.Stats().PairCalls))
+	}
+	// The same number submitted again with time left: the same code.
+	if again := askCode(t, w, "+49 170 1234567"); again.Code != "AAAA-1111" || len(w.fake.Stats().PairCalls) != 1 {
+		t.Fatalf("with 100 s left: %+v", again)
 	}
 
 	// The phone asks for a fresh code on the same connection: the code
 	// changes, the end does not.
 	w.fake.Emit(link.EvPairCodeRefresh{})
-	waitFor(t, func() bool { return w.s.LinkStatus()["connect"].(contract.ConnectStep).Code == "BBBB-2222" })
-	st := w.s.LinkStatus()["connect"].(contract.ConnectStep)
-	if st.ExpiresAt != contract.Time(start.Add(160*time.Second)) {
+	waitFor(t, func() bool { return connect(t, w, contract.ActionPoll).Code == "BBBB-2222" })
+	if st := connect(t, w, contract.ActionPoll); st.ExpiresAt != contract.Time(start.Add(160*time.Second)) {
 		t.Errorf("a fresh code moved the expiry to %s", st.ExpiresAt)
 	}
 	if got := w.fake.Stats().PairCalls[1]; !strings.HasSuffix(got, "|true") {
@@ -760,43 +844,104 @@ func TestPairingCodeExpiryAndFreshCode(t *testing.T) {
 	if len(w.fake.Stats().PairCalls) != 2 {
 		t.Errorf("a manual refresh asked for a code")
 	}
+	// The person presses "Get a new one" with time left: another code on
+	// the same connection, the same end.
+	s = connect(t, w, contract.ActionRefresh)
+	if s.Code != "CCCC-3333" || s.ExpiresAt != contract.Time(start.Add(160*time.Second)) || !strings.HasSuffix(w.fake.Stats().PairCalls[2], "|true") {
+		t.Fatalf("refresh with time left: %+v %v", s, w.fake.Stats().PairCalls)
+	}
 
-	// Past its time the code is gone, and says so.
-	w.clock.add(101 * time.Second)
-	st = w.s.LinkStatus()["connect"].(contract.ConnectStep)
-	if st.State != contract.StateFailed || st.Reason != "code_expired" || st.Code != "" {
+	// Past its time the step stays the same: the server's clients count
+	// down to expires_at and offer a new one.  The login connection is
+	// closed by the skill itself.
+	disconnects := w.fake.Stats().Disconnects
+	w.after(101 * time.Second)
+	if st := connect(t, w, contract.ActionPoll); !reflect.DeepEqual(st, s) {
 		t.Fatalf("after 161 s: %+v", st)
 	}
-	// Asking again gives a fresh code on a new connection, with the full
-	// time.
+	waitFor(t, func() bool { return w.fake.Stats().Disconnects == disconnects+1 })
+	w.after(time.Second)
+	time.Sleep(50 * time.Millisecond)
+	if w.fake.Stats().Disconnects != disconnects+1 {
+		t.Error("the login connection of a code that ran out was closed more than once")
+	}
+	// "Get a new one" gives a fresh code on a new connection, with the
+	// full time, without the number being typed again.
 	restart := w.clock.now()
-	s = askCode(t, w, "+49 170 1234567")
-	if s.Code != "CCCC-3333" || s.ExpiresAt != contract.Time(restart.Add(160*time.Second)) {
+	s = connect(t, w, contract.ActionRefresh)
+	if s.Code != "DDDD-4444" || s.ExpiresAt != contract.Time(restart.Add(160*time.Second)) {
 		t.Fatalf("fresh code: %+v", s)
 	}
-	if got := w.fake.Stats().PairCalls[2]; !strings.HasSuffix(got, "|false") {
+	if got := w.fake.Stats().PairCalls[3]; got != "491701234567|Chrome (Linux)|false" {
 		t.Errorf("after expiry the code was asked on the old connection: %q", got)
 	}
 
-	// WhatsApp closing the login connection ends the code at once.
+	// WhatsApp closing the login connection ends the code; a refresh then
+	// opens a new one.
 	w.fake.Emit(link.EvPairingClosed{})
-	if st = w.s.LinkStatus()["connect"].(contract.ConnectStep); st.Reason != "code_expired" {
-		t.Fatalf("after the login connection closed: %+v", st)
-	}
-	// A code with too little time left is replaced, not shown.
-	s = askCode(t, w, "+49 170 1234567")
-	if s.Code != "DDDD-4444" {
+	if s = connect(t, w, contract.ActionRefresh); s.Code != "EEEE-5555" || !strings.HasSuffix(w.fake.Stats().PairCalls[4], "|false") {
 		t.Fatalf("after closing: %+v", s)
 	}
+	// A code with too little time left is replaced, not shown.
 	w.clock.add(130 * time.Second)
-	s = askCode(t, w, "+49 170 1234567")
-	if s.Code == "DDDD-4444" {
-		t.Fatalf("a code with 30 s left was shown again")
+	if s = askCode(t, w, "+49 170 1234567"); s.Code != "FFFF-6666" {
+		t.Fatalf("a code with 30 s left was shown again: %+v", s)
 	}
 }
 
-func mustStart(w *world, phone string) (map[string]any, error) {
-	return w.s.LinkStart(ctx, phone, true)
+func TestHalfMadeLinkEndsByItself(t *testing.T) {
+	// The server restarts in the middle of an attempt and never says
+	// cancel.
+	w := unlinked(t)
+	connect(t, w, contract.ActionStart)
+	askCode(t, w, "+49 170 1234567")
+	disconnects := w.fake.Stats().Disconnects
+	w.after(161 * time.Second)
+	waitFor(t, func() bool { return w.fake.Stats().Disconnects == disconnects+1 })
+	// For as long as an attempt can last, a new code can be asked for.
+	w.after(19 * time.Minute)
+	if s := connect(t, w, contract.ActionPoll); s.State != contract.StateShow {
+		t.Fatalf("19 minutes later: %+v", s)
+	}
+	// Then the number is forgotten too.
+	w.after(2 * time.Minute)
+	if s := connect(t, w, contract.ActionPoll); s.State != contract.StateFailed || !*s.Retry {
+		t.Fatalf("after the attempt's time: %+v", s)
+	}
+	if s := connect(t, w, contract.ActionRefresh); s.State != contract.StateFailed {
+		t.Fatalf("refresh with nothing to refresh: %+v", s)
+	}
+	if len(w.fake.Stats().PairCalls) != 1 {
+		t.Error("WhatsApp was asked for a code nobody asked for")
+	}
+	// A new attempt starts with the notice again.
+	if s := connect(t, w, contract.ActionStart); s.State != contract.StateInput {
+		t.Fatalf("new attempt: %+v", s)
+	}
+}
+
+func TestCancelGivesUpOnlyTheCurrentAttemptAndNeverALink(t *testing.T) {
+	w := unlinked(t)
+	connect(t, w, contract.ActionStart)
+	askCode(t, w, "+49 170 1234567")
+	disconnects := w.fake.Stats().Disconnects
+	// A cancel for an attempt that is not the current one changes nothing.
+	if _, err := w.s.Link(ctx, contract.ConnectCall{Action: contract.ActionCancel, Attempt: "an-older-attempt"}); err != nil {
+		t.Fatal(err)
+	}
+	if s := connect(t, w, contract.ActionPoll); s.State != contract.StateShow || w.fake.Stats().Disconnects != disconnects {
+		t.Fatalf("after a foreign cancel: %+v", s)
+	}
+	connect(t, w, contract.ActionCancel)
+	if s := connect(t, w, contract.ActionPoll); s.State != contract.StateFailed || w.fake.Stats().Disconnects != disconnects+1 {
+		t.Fatalf("after cancel: %+v, %d disconnects", s, w.fake.Stats().Disconnects-disconnects)
+	}
+	// A link that is made is not undone by a cancel.
+	w = newWorld(t)
+	connect(t, w, contract.ActionCancel)
+	if w.fake.Stats().Unlinks != 0 || w.fake.Stats().Disconnects != 0 || !w.fake.Linked() {
+		t.Fatal("cancel touched a link that was made")
+	}
 }
 
 func waitFor(t *testing.T, ok func() bool) {
@@ -813,70 +958,129 @@ func waitFor(t *testing.T, ok func() bool) {
 
 func TestPairingSucceeds(t *testing.T) {
 	w := unlinked(t)
+	connect(t, w, contract.ActionStart)
 	askCode(t, w, "+49 170 1234567")
 	w.fake.Set(func(f *linktest.Fake) { f.IsLinked, f.IsConnected = true, true })
 	w.fake.Emit(link.EvPaired{Account: "+491701234567"})
 	w.fake.Emit(link.EvConnected{})
-	st := w.s.LinkStatus()["connect"].(contract.ConnectStep)
-	if st.State != contract.StateConnected || st.DeviceName != "Chrome (Linux)" || st.Account == "" {
-		t.Fatalf("status: %+v", st)
+	st := connect(t, w, contract.ActionPoll)
+	if st.State != contract.StateDone || st.Account != "+491700000000" || !strings.Contains(st.Text.EN, "Chrome (Linux)") {
+		t.Fatalf("after pairing: %+v", st)
 	}
 	if _, err := w.s.ListChats(ctx, 10); err != nil {
 		t.Fatalf("list_chats after linking: %v", err)
 	}
-	// Linking again when linked asks for no code.
-	res, err := w.s.LinkStart(ctx, "", false)
-	s := step(t, res, err)
-	if s.State != contract.StateConnected || len(w.fake.Stats().PairCalls) != 1 {
-		t.Fatalf("link_start when linked: %+v", s)
+	// Starting again when linked is done at once and asks for no code.
+	if s := connect(t, w, contract.ActionStart); s.State != contract.StateDone || len(w.fake.Stats().PairCalls) != 1 {
+		t.Fatalf("start when linked: %+v", s)
+	}
+	if s := askCode(t, w, "+49 170 7654321"); s.State != contract.StateDone || len(w.fake.Stats().PairCalls) != 1 {
+		t.Fatalf("a number submitted when linked: %+v", s)
 	}
 }
 
 func TestPasskeyStepIsSaidPlainly(t *testing.T) {
 	w := unlinked(t)
+	connect(t, w, contract.ActionStart)
 	askCode(t, w, "+49 170 1234567")
 	w.fake.Emit(link.EvPasskeyRequired{})
-	st := w.s.LinkStatus()["connect"].(contract.ConnectStep)
-	if st.State != contract.StateFailed || st.Reason != "passkey_required" || st.Code != "" {
+	st := connect(t, w, contract.ActionPoll)
+	if st.State != contract.StateFailed || st.Code != "" || !*st.Retry {
 		t.Fatalf("status: %+v", st)
 	}
 	for _, must := range []string{"passkey", "nothing was linked", "Settings"} {
-		if !strings.Contains(st.Message, must) {
-			t.Errorf("the message does not say %q: %s", must, st.Message)
+		if !strings.Contains(st.Reason.EN, must) {
+			t.Errorf("the message does not say %q: %s", must, st.Reason.EN)
 		}
 	}
 	// Asking again starts over.
-	if s := askCode(t, w, "+49 170 1234567"); s.State != contract.StateShowCode || len(w.fake.Stats().PairCalls) != 2 {
+	if s := askCode(t, w, "+49 170 1234567"); s.State != contract.StateShow || len(w.fake.Stats().PairCalls) != 2 {
 		t.Fatalf("after the passkey step: %+v", s)
 	}
 }
 
-func TestPairingErrorsArePlain(t *testing.T) {
-	for code, want := range map[string]string{
-		link.ErrNameRejected: "device_name_rejected",
-		link.ErrPhoneInvalid: "phone_invalid",
-		link.ErrRateLimited:  "whatsapp_rate_limit",
-		link.ErrNotConnected: "whatsapp_unreachable",
+func TestPairingErrorsAreStepsAPersonCanReadNeverErrors(t *testing.T) {
+	for code, want := range map[string]struct {
+		state string
+		retry bool
+		says  string
+	}{
+		link.ErrNameRejected: {contract.StateFailed, false, "refused the name"},
+		link.ErrPhoneInvalid: {contract.StateInput, false, "not a phone number"},
+		link.ErrRateLimited:  {contract.StateFailed, true, "too many codes"},
+		link.ErrNotConnected: {contract.StateFailed, true, "could not be reached"},
 	} {
 		w := unlinked(t)
 		w.fake.Set(func(f *linktest.Fake) { f.PairErr = &link.Error{Code: code, Detail: "iq error 400 from whatsmeow"} })
-		_, err := mustStart(w, "+49 170 1234567")
-		if failCode(err) != want || strings.Contains(err.Error(), "whatsmeow") {
-			t.Errorf("%s: %v", code, err)
+		connect(t, w, contract.ActionStart)
+		s := askCode(t, w, "+49 170 1234567")
+		said := s.Reason
+		if s.State == contract.StateInput {
+			said = s.Text
 		}
-		if st := w.s.LinkStatus()["connect"].(contract.ConnectStep); st.State != contract.StateNotConnected {
-			t.Errorf("%s: status %+v", code, st)
+		if s.State != want.state || !strings.Contains(said.EN, want.says) || strings.Contains(said.EN, "whatsmeow") {
+			t.Errorf("%s: %+v", code, s)
+		}
+		if s.State == contract.StateFailed && *s.Retry != want.retry {
+			t.Errorf("%s: retry %v", code, *s.Retry)
+		}
+		if st := connect(t, w, contract.ActionPoll); st.State != contract.StateFailed {
+			t.Errorf("%s: poll afterwards %+v", code, st)
 		}
 	}
 }
 
-func TestUnlinkRemovesTheDeviceAndEverythingKept(t *testing.T) {
+func TestANetworkThatHangsIsAnsweredInTheSkillsWords(t *testing.T) {
+	// The server waits 30 seconds for a call of the connect step and then
+	// shows a sentence of its own.
+	w := unlinked(t)
+	w.cfg.PairWait = 300 * time.Millisecond
+	w.st.Close()
+	w.open()
+	w.fake.Set(func(f *linktest.Fake) { f.IsLinked = false; f.PairHangs = true })
+	connect(t, w, contract.ActionStart)
+	began := time.Now()
+	s := askCode(t, w, "+49 170 1234567")
+	if s.State != contract.StateFailed || !*s.Retry || !strings.Contains(s.Reason.EN, "could not be reached") {
+		t.Fatalf("a request that hangs: %+v", s)
+	}
+	if took := time.Since(began); took > 2*time.Second {
+		t.Fatalf("the step took %s", took)
+	}
+	// Nothing of the attempt is left, and the next one starts fresh.
+	if st := connect(t, w, contract.ActionPoll); st.State != contract.StateFailed {
+		t.Fatalf("poll afterwards: %+v", st)
+	}
+	w.fake.Set(func(f *linktest.Fake) { f.PairHangs = false })
+	if s := askCode(t, w, "+49 170 1234567"); s.State != contract.StateShow {
+		t.Fatalf("the next attempt: %+v", s)
+	}
+
+	// A connection that hangs while opening holds up no call for longer
+	// than the call is willing to wait, and is opened once, not per call.
+	w = newWorld(t)
+	w.fake.Set(func(f *linktest.Fake) { f.ConnectHangs = 2 * time.Second })
+	began = time.Now()
+	for i := 0; i < 3; i++ {
+		if res, err := w.s.ListChats(ctx, 10); err != nil || res["up_to_date"] != false {
+			t.Fatalf("list_chats while the connection hangs: %v %v", res, err)
+		}
+	}
+	if took := time.Since(began); took > 1500*time.Millisecond {
+		t.Fatalf("three calls took %s behind a connection that hangs", took)
+	}
+	if n := w.fake.Stats().Connects; n != 1 {
+		t.Errorf("the connection was opened %d times at once", n)
+	}
+}
+
+func TestDisconnectRemovesTheDeviceAndEverythingKept(t *testing.T) {
 	w := newWorld(t)
 	w.in(anna, anna, "Hallo")
 	w.after(31 * time.Second)
-	res, err := w.s.Unlink(ctx)
-	if err != nil || res["removed_at_whatsapp"] != true {
-		t.Fatalf("unlink: %v %v", res, err)
+	res, err := w.s.Link(ctx, contract.ConnectCall{Action: contract.ActionDisconnect})
+	if err != nil || res.(map[string]any)["removed_at_whatsapp"] != true {
+		t.Fatalf("disconnect: %v %v", res, err)
 	}
 	if w.fake.Stats().Unlinks != 1 {
 		t.Fatal("the linked device was not removed at WhatsApp")
@@ -887,20 +1091,37 @@ func TestUnlinkRemovesTheDeviceAndEverythingKept(t *testing.T) {
 	if items := w.items(rules.SignalMessage); len(items) != 0 {
 		t.Error("items kept after unlinking")
 	}
-	if _, err := w.s.ListChats(ctx, 10); !contract.IsNeedsConnecting(err) {
+	if _, err := w.s.ListChats(ctx, 10); !isGone(err) {
 		t.Errorf("after unlinking: %v", err)
 	}
-	if st := w.s.LinkStatus()["connect"].(contract.ConnectStep); st.State != contract.StateNotConnected {
-		t.Errorf("status after unlinking: %+v", st)
+	if s := connect(t, w, contract.ActionStart); s.State != contract.StateInput {
+		t.Errorf("start after unlinking: %+v", s)
 	}
 
-	// WhatsApp can't be told: the keys go all the same, and the person is
-	// told what is left to do on the phone.
+	// WhatsApp can't be told: the keys go all the same.
 	w = newWorld(t)
 	w.fake.Set(func(f *linktest.Fake) { f.UnlinkErr = errors.New("offline") })
-	res, err = w.s.Unlink(ctx)
-	if err != nil || res["removed_at_whatsapp"] != false || !strings.Contains(res["message"].(string), "Linked devices") {
-		t.Fatalf("unlink offline: %v %v", res, err)
+	res, err = w.s.Link(ctx, contract.ConnectCall{Action: contract.ActionDisconnect})
+	if err != nil || res.(map[string]any)["removed_at_whatsapp"] != false || w.fake.Linked() {
+		t.Fatalf("disconnect offline: %v %v", res, err)
+	}
+
+	// WhatsApp does not answer: the server waits 20 seconds and then wipes
+	// the store, so the skill is done before that.
+	w = newWorld(t)
+	w.cfg.ConnectWait = time.Minute
+	w.st.Close()
+	w.open()
+	w.fake.Set(func(f *linktest.Fake) { f.ConnectHangs = 40 * time.Second })
+	began := time.Now()
+	if _, err := w.s.Link(ctx, contract.ConnectCall{Action: contract.ActionDisconnect}); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > 15*time.Second {
+		t.Fatalf("disconnect took %s", took)
+	}
+	if w.fake.Stats().Unlinks != 1 {
+		t.Error("the keys were not removed")
 	}
 }
 
@@ -1012,12 +1233,15 @@ func TestGroupSendCanNeverBeAllowedWithoutAsking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The reserved key of a send result: the real name, and for a group
+	// that "just do it" is never to be offered or used.
 	r := res["recipient"].(contract.Recipient)
-	if !r.NeverAuto || r.Kind != "group" || r.ID != family || r.Name != "Family" {
+	if !r.Never || r.Name != "Family" {
 		t.Errorf("recipient of a group send: %+v", r)
 	}
+	// No other result uses the server's key.
 	d, err := w.s.DescribeChat(ctx, family)
-	if err != nil || !d["recipient"].(contract.Recipient).NeverAuto {
+	if _, has := d["recipient"]; err != nil || has || d["kind"] != "group" {
 		t.Errorf("describe_chat for a group: %v %v", d, err)
 	}
 
@@ -1026,7 +1250,7 @@ func TestGroupSendCanNeverBeAllowedWithoutAsking(t *testing.T) {
 		t.Fatal(err)
 	}
 	r = res["recipient"].(contract.Recipient)
-	if r.NeverAuto || r.Kind != "direct" || r.ID != anna || r.Name != "Anna" {
+	if r.Never || r.Name != "Anna" {
 		t.Errorf("recipient of a direct send: %+v", r)
 	}
 	// The group is asked about at WhatsApp every time, not taken from the

@@ -35,12 +35,14 @@ type Fake struct {
 	GroupErr        error
 
 	// What the next calls answer.
-	ConnectErr error
-	SendErr    error
-	RevokeErr  error
-	PairErr    error
-	UnlinkErr  error
-	Codes      []string // pairing codes handed out in order
+	ConnectErr   error
+	ConnectHangs time.Duration // Connect takes this long to fail
+	SendErr      error
+	RevokeErr    error
+	PairErr      error
+	PairHangs    bool // PairingCode does not answer before its context ends
+	UnlinkErr    error
+	Codes        []string // pairing codes handed out in order
 
 	// What was asked.
 	Connects     int
@@ -121,6 +123,13 @@ func (f *Fake) Connect(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Connects++
+	if f.ConnectHangs > 0 {
+		hang := f.ConnectHangs
+		f.mu.Unlock()
+		time.Sleep(hang)
+		f.mu.Lock()
+		return &link.Error{Code: link.ErrNotConnected, Detail: "dial timed out"}
+	}
 	if f.ConnectErr != nil {
 		return f.ConnectErr
 	}
@@ -137,10 +146,18 @@ func (f *Fake) Disconnect() {
 	f.IsConnected = false
 }
 
-func (f *Fake) PairingCode(_ context.Context, phone, deviceName string, fresh bool) (string, error) {
+func (f *Fake) PairingCode(ctx context.Context, phone, deviceName string, fresh bool) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.PairCalls = append(f.PairCalls, fmt.Sprintf("%s|%s|%v", phone, deviceName, fresh))
+	if f.PairHangs {
+		f.mu.Unlock()
+		// A network that hangs outlasts the caller's patience.
+		<-ctx.Done()
+		time.Sleep(50 * time.Millisecond)
+		f.mu.Lock()
+		return "", &link.Error{Code: link.ErrNotConnected, Detail: "no login offer in time"}
+	}
 	if f.PairErr != nil {
 		return "", f.PairErr
 	}

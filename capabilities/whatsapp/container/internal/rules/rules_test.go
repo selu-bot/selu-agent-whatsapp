@@ -314,16 +314,36 @@ func TestNormalizePhone(t *testing.T) {
 
 func TestStopSentences(t *testing.T) {
 	seen := map[string]bool{}
-	for _, r := range []link.StopReason{link.LoggedOut, link.PhoneGone, link.Banned, link.TempBanned, link.Replaced, link.Outdated, link.Refused} {
-		s := StopSentence(r, time.Time{})
-		if s == "" || seen[s] {
-			t.Errorf("%s has no sentence of its own: %q", r, s)
+	for _, r := range []link.StopReason{link.LoggedOut, link.PhoneGone, link.Banned, link.TempBanned, link.Replaced, link.Outdated, link.Refused, link.Unlinked} {
+		w := StopWords(r, t0.Add(6*time.Hour))
+		for _, s := range []string{w.EN, w.DE} {
+			// The server shows 300 characters of it.
+			if s == "" || seen[s] || len([]rune(s)) > 300 {
+				t.Errorf("%s: no sentence of its own, or too long: %q", r, s)
+			}
+			seen[s] = true
 		}
-		seen[s] = true
 	}
 	until := t0.Add(6 * time.Hour)
-	if s := StopSentence(link.TempBanned, until); !strings.Contains(s, "2026-12-19T16:00:00Z") {
-		t.Errorf("the temporary ban does not say until when: %s", s)
+	if w := StopWords(link.TempBanned, until); !strings.Contains(w.EN, "2026-12-19T16:00:00Z") || !strings.Contains(w.DE, "2026-12-19T16:00:00Z") {
+		t.Errorf("the temporary ban does not say until when: %+v", w)
+	}
+	// What the server is told, in its words.
+	for r, want := range map[link.StopReason]string{
+		link.LoggedOut: "removed", link.PhoneGone: "logged_out", link.Banned: "banned", link.TempBanned: "temporarily_banned",
+		link.Replaced: "other", link.Outdated: "other", link.Refused: "other", link.Unlinked: "other",
+	} {
+		if g := Gone(r, time.Time{}, t0); g.Reason != want || !g.Until.IsZero() {
+			t.Errorf("Gone(%s) = %+v", r, g)
+		}
+	}
+	// A ban that is still running is a pause with its end; once it is over
+	// the person is asked, and nothing resumes by itself.
+	if g := Gone(link.TempBanned, until, t0); !g.Until.Equal(until) {
+		t.Errorf("a running ban has no end: %+v", g)
+	}
+	if g := Gone(link.TempBanned, until, until.Add(time.Minute)); !g.Until.IsZero() {
+		t.Errorf("a ban that is over is still a pause: %+v", g)
 	}
 	for r, want := range map[link.StopReason]bool{
 		link.LoggedOut: true, link.PhoneGone: true, link.Banned: true, link.Unlinked: true,

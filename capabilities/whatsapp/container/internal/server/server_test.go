@@ -1,9 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -21,10 +27,20 @@ import (
 )
 
 const (
-	keyA = "key-of-person-a-0123456789abcdef"
+	keyA = "key-of-person-a-0123456789abcdef" // 32 bytes each
 	keyB = "key-of-person-b-0123456789abcdef"
 	anna = "491701111111@s.whatsapp.net"
 )
+
+// storeContext is the context_json the server sends with a call for a
+// person: where their store is and its key.
+func storeContext(dir, key string) []byte {
+	if key == "" {
+		return nil
+	}
+	raw, _ := json.Marshal(map[string]any{"store": map[string]any{"path": dir, "key": base64.StdEncoding.EncodeToString([]byte(key))}})
+	return raw
+}
 
 type rig struct {
 	t      *testing.T
@@ -37,8 +53,6 @@ type rig struct {
 func newRig(t *testing.T) *rig {
 	t.Helper()
 	dir := t.TempDir()
-	t.Setenv(contract.StoreDirEnv, dir)
-	t.Setenv(contract.StoreKeyName, "")
 	cfg := config.Default()
 	cfg.CoalesceQuiet = 0 // report at the next tick
 	cfg.ConnectWait = 200 * time.Millisecond
@@ -63,12 +77,7 @@ func newRig(t *testing.T) *rig {
 func (r *rig) invoke(tool string, args map[string]any, key string) (map[string]any, string) {
 	r.t.Helper()
 	a, _ := json.Marshal(args)
-	cfg := map[string]any{}
-	if key != "" {
-		cfg[contract.StoreKeyName] = key
-	}
-	c, _ := json.Marshal(cfg)
-	resp, err := r.client.Invoke(context.Background(), &pb.InvokeRequest{ToolName: tool, ArgsJson: a, ConfigJson: c, CapabilityId: "whatsapp"})
+	resp, err := r.client.Invoke(context.Background(), &pb.InvokeRequest{ToolName: tool, ArgsJson: a, ContextJson: storeContext(r.dir, key), CapabilityId: "whatsapp"})
 	if err != nil {
 		r.t.Fatalf("%s: gRPC status %v; a failure belongs into InvokeResponse.error", tool, err)
 	}
@@ -110,10 +119,23 @@ func TestHealthcheckAndAboutNeedNothing(t *testing.T) {
 	}
 }
 
+// gone returns what a result says under the reserved key, if it does.
+func gone(out map[string]any) map[string]any {
+	said, _ := out[contract.NeedsConnectingKey].(map[string]any)
+	return said
+}
+
 func TestStoreKeyComesWithTheCall(t *testing.T) {
 	r := newRig(t)
-	// No key: the skill says what is missing and touches nothing.
-	for _, tool := range Tools {
+	// Nothing is opened when the process starts: the key is not there yet.
+	if entries, _ := os.ReadDir(r.dir); len(entries) != 0 {
+		t.Fatalf("the store was touched before a call brought its key: %v", entries)
+	}
+	// A call without a key (the server makes those for nobody): the skill
+	// says what is missing and touches nothing.  The key is not looked for
+	// in config_json or in the environment.
+	t.Setenv("SELU_STORE_KEY", keyA)
+	for _, tool := range append([]string{contract.ConnectTool}, Tools...) {
 		if tool == "about" {
 			continue
 		}
@@ -121,63 +143,141 @@ func TestStoreKeyComesWithTheCall(t *testing.T) {
 			t.Errorf("%s without a store key: %q", tool, errText)
 		}
 	}
-	if r.fake.Stats().Connects != 0 {
-		t.Fatal("WhatsApp was contacted without a store")
+	resp, _ := r.srv.Invoke(context.Background(), &pb.InvokeRequest{ToolName: "list_chats",
+		ConfigJson: []byte(`{"SELU_STORE_KEY":"` + keyA + `"}`)})
+	if codeOf(resp.Error) != "store_unavailable" {
+		t.Errorf("a key in config_json was used: %q", resp.Error)
+	}
+	if entries, _ := os.ReadDir(r.dir); len(entries) != 0 || r.fake.Stats().Connects != 0 {
+		t.Fatal("the store or WhatsApp was touched without a key")
 	}
 
+	// The first call with a key opens the store.
 	r.fake.Set(func(f *linktest.Fake) { f.IsLinked = false })
-	out, errText := r.invoke("link_status", nil, keyA)
-	if errText != "" || out["connect"].(map[string]any)["state"] != contract.StateNotConnected {
-		t.Fatalf("link_status with a key: %v %q", out, errText)
+	out, errText := r.invoke(contract.ConnectTool, map[string]any{"action": "start", "session": "s1", "language": "de"}, keyA)
+	if errText != "" || out["state"] != contract.StateInput {
+		t.Fatalf("start with a key: %v %q", out, errText)
+	}
+	raw, err := os.ReadFile(filepath.Join(r.dir, store.FileName))
+	if err != nil || len(raw) == 0 || bytes.Contains(raw, []byte("SQLite format 3")) {
+		t.Fatalf("the store is not there, or not encrypted: %v", err)
 	}
 	// Another person's key never reaches this person's store.
-	if _, errText := r.invoke("link_status", nil, keyB); codeOf(errText) != "other_owner" {
-		t.Fatalf("another person's key: %q", errText)
-	}
-	if _, errText := r.invoke("list_chats", nil, keyB); codeOf(errText) != "other_owner" {
-		t.Fatalf("another person's key: %q", errText)
+	for _, tool := range []string{contract.ConnectTool, "list_chats"} {
+		if _, errText := r.invoke(tool, map[string]any{"action": "poll"}, keyB); codeOf(errText) != "other_owner" {
+			t.Fatalf("%s with another person's key: %q", tool, errText)
+		}
 	}
 	// The first person is still served.
-	if _, errText := r.invoke("link_status", nil, keyA); errText != "" {
+	if _, errText := r.invoke(contract.ConnectTool, map[string]any{"action": "poll"}, keyA); errText != "" {
 		t.Fatalf("the owner after a foreign call: %q", errText)
 	}
 
 	// After a restart, the wrong key does not open the store.
 	r.srv.Close()
-	r2 := &rig{t: t, fake: linktest.New()}
+	r2 := &rig{t: t, fake: linktest.New(), dir: r.dir}
 	r2.srv = New(config.Default(), func(context.Context, *store.Store, config.Config) (link.Link, error) { return r2.fake, nil })
 	defer r2.srv.Close()
-	resp, _ := r2.srv.Invoke(context.Background(), &pb.InvokeRequest{ToolName: "link_status",
-		ConfigJson: []byte(`{"SELU_STORE_KEY":"` + keyB + `"}`)})
+	resp, _ = r2.srv.Invoke(context.Background(), &pb.InvokeRequest{ToolName: "list_chats", ContextJson: storeContext(r.dir, keyB)})
 	if codeOf(resp.Error) != "store_key_rejected" {
 		t.Fatalf("wrong key after a restart: %q", resp.Error)
 	}
-	resp, _ = r2.srv.Invoke(context.Background(), &pb.InvokeRequest{ToolName: "link_status",
-		ConfigJson: []byte(`{"SELU_STORE_KEY":"` + keyA + `"}`)})
+	resp, _ = r2.srv.Invoke(context.Background(), &pb.InvokeRequest{ToolName: "list_chats", ContextJson: storeContext(r.dir, keyA)})
 	if resp.Error != "" {
 		t.Fatalf("right key after a restart: %q", resp.Error)
 	}
 }
 
-func TestToolErrorsAreCodeAndSentence(t *testing.T) {
+func TestConnectStepOverTheWire(t *testing.T) {
 	r := newRig(t)
 	r.fake.Set(func(f *linktest.Fake) { f.IsLinked = false })
-	cases := map[string]string{
-		"list_chats":         contract.NeedsConnectingCode,
-		"read_chat":          contract.NeedsConnectingCode,
-		"send_message":       contract.NeedsConnectingCode,
-		"send_group_message": contract.NeedsConnectingCode,
-		"watch_messages":     contract.NeedsConnectingCode,
-		"forward_message":    "unknown_tool",
-		"post_status":        "unknown_tool",
-		"join_group":         "unknown_tool",
-		"mark_read":          "unknown_tool",
-	}
-	for tool, want := range cases {
-		_, errText := r.invoke(tool, map[string]any{"chat_id": anna, "text": "hi"}, keyA)
-		if codeOf(errText) != want {
-			t.Errorf("%s: %q, want %s", tool, errText, want)
+	call := func(action string, values map[string]any) map[string]any {
+		t.Helper()
+		args := map[string]any{"action": action, "session": "5f0c8a3e-attempt", "language": "de"}
+		if values != nil {
+			args["values"] = values
 		}
+		out, errText := r.invoke(contract.ConnectTool, args, keyA)
+		if errText != "" {
+			t.Fatalf("%s: a step is never an error: %q", action, errText)
+		}
+		return out
+	}
+	en := func(v any) string { return v.(map[string]any)["en"].(string) }
+
+	step := call("start", nil)
+	field := step["fields"].([]any)[0].(map[string]any)
+	if step["state"] != "input" || field["name"] != "phone" || field["type"] != "phone" || field["required"] != true ||
+		!strings.Contains(en(step["text"]), "not an official") || step["text"].(map[string]any)["de"] == "" || en(field["label"]) == "" {
+		t.Fatalf("start: %v", step)
+	}
+	step = call("submit", map[string]any{"phone": "+49 170 1234567"})
+	if step["state"] != "show" || step["code"] != "AAAA-BBBB" || step["can_refresh"] != true || step["poll_after_s"] != float64(2) {
+		t.Fatalf("submit: %v", step)
+	}
+	if _, err := time.Parse(time.RFC3339, step["expires_at"].(string)); err != nil {
+		t.Fatalf("expires_at: %v", step["expires_at"])
+	}
+	if again := call("poll", nil); !reflect.DeepEqual(again, step) {
+		t.Fatalf("poll changed the step: %v", again)
+	}
+	r.fake.Set(func(f *linktest.Fake) { f.IsLinked = true })
+	r.fake.Emit(link.EvPaired{Account: "+491700000000"})
+	if step = call("poll", nil); step["state"] != "done" || step["account"] != "+491700000000" {
+		t.Fatalf("after pairing: %v", step)
+	}
+	// Disconnect: the device is removed at WhatsApp, and every tool then
+	// says the link is gone.
+	call("disconnect", nil)
+	if r.fake.Stats().Unlinks != 1 {
+		t.Fatal("disconnect did not unlink the device")
+	}
+	out, errText := r.invoke("list_chats", nil, keyA)
+	if errText != "" || gone(out) == nil {
+		t.Fatalf("after disconnect: %v %q", out, errText)
+	}
+}
+
+func TestTheLinkIsGoneIsASuccessfulResult(t *testing.T) {
+	r := newRig(t)
+	r.fake.Set(func(f *linktest.Fake) { f.IsLinked = false })
+	for _, tool := range []string{"list_chats", "read_chat", "find_chat", "describe_chat", "get_message", "send_message", "send_group_message", "delete_sent_message", "watch_messages"} {
+		out, errText := r.invoke(tool, map[string]any{"chat_id": anna, "text": "hi", "query": "a", "message": anna + "/X"}, keyA)
+		said := gone(out)
+		if errText != "" || said == nil || len(out) != 1 {
+			t.Errorf("%s: %v %q", tool, out, errText)
+			continue
+		}
+		text, _ := said["text"].(map[string]any)
+		if said["reason"] != "other" || text["en"] == "" || text["de"] == "" {
+			t.Errorf("%s: %v", tool, said)
+		}
+	}
+	// No other result uses one of the server's keys.
+	r2 := newRig(t)
+	out, errText := r2.invoke("list_chats", nil, keyA)
+	if errText != "" {
+		t.Fatal(errText)
+	}
+	for _, reserved := range []string{contract.NeedsConnectingKey, contract.RecipientKey, "changed_by_the_user"} {
+		if _, has := out[reserved]; has {
+			t.Errorf("list_chats uses the reserved key %s", reserved)
+		}
+	}
+}
+
+func TestToolErrorsAreCodeAndSentence(t *testing.T) {
+	r := newRig(t)
+	// The tools the first version had for linking are gone: the server
+	// leads the person through it, the model never does.
+	for _, tool := range []string{"forward_message", "post_status", "join_group", "mark_read", "link_start", "link_status", "unlink"} {
+		_, errText := r.invoke(tool, map[string]any{"chat_id": anna, "text": "hi"}, keyA)
+		if codeOf(errText) != "unknown_tool" {
+			t.Errorf("%s: %q, want unknown_tool", tool, errText)
+		}
+	}
+	if _, errText := r.invoke("read_chat", map[string]any{"chat_id": "nobody@s.whatsapp.net"}, keyA); codeOf(errText) != "unknown_chat" {
+		t.Errorf("unknown chat: %q", errText)
 	}
 	resp, err := r.client.Invoke(context.Background(), &pb.InvokeRequest{ToolName: "list_chats", ArgsJson: []byte("[1,2")})
 	if err != nil || codeOf(resp.Error) != "invalid_arguments" {
@@ -187,10 +287,10 @@ func TestToolErrorsAreCodeAndSentence(t *testing.T) {
 
 func TestListenerOverTheWire(t *testing.T) {
 	r := newRig(t)
-	cfg, _ := json.Marshal(map[string]any{contract.StoreKeyName: keyA})
+	storeCtx := storeContext(r.dir, keyA)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	stream, err := r.client.StreamInvoke(ctx, &pb.InvokeRequest{ToolName: "watch_messages", ArgsJson: []byte(`{"kind":"message"}`), ConfigJson: cfg})
+	stream, err := r.client.StreamInvoke(ctx, &pb.InvokeRequest{ToolName: "watch_messages", ArgsJson: []byte(`{"kind":"message"}`), ContextJson: storeCtx})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,24 +326,35 @@ func TestListenerOverTheWire(t *testing.T) {
 		t.Fatalf("get_message: %v %q", full, errText)
 	}
 
-	// Logged out on the phone: the stream ends with the typed result.
+	// Logged out on the phone: the last chunk says so under the reserved
+	// key, as data and not as an error, and the stream ends.
+	isGone := func(c *pb.InvokeChunk) bool {
+		var out map[string]any
+		json.Unmarshal(c.Data, &out)
+		said := gone(out)
+		return c.Error == "" && c.Done && said != nil && said["reason"] == "removed" &&
+			strings.Contains(said["text"].(map[string]any)["en"].(string), "Link WhatsApp again")
+	}
 	r.fake.Set(func(f *linktest.Fake) { f.IsLinked, f.IsConnected = false, false })
 	r.fake.Emit(link.EvStopped{Reason: link.LoggedOut})
 	last, err := stream.Recv()
 	if err != nil {
-		t.Fatalf("the stream broke instead of ending with an error chunk: %v", err)
+		t.Fatalf("the stream broke instead of ending with a last chunk: %v", err)
 	}
-	if codeOf(last.Error) != contract.NeedsConnectingCode || !last.Done || !strings.Contains(last.Error, "Link WhatsApp again") {
+	if !isGone(last) {
 		t.Fatalf("last chunk: %+v", last)
+	}
+	if _, err := stream.Recv(); err != io.EOF {
+		t.Fatalf("the stream stayed open after its last chunk: %v", err)
 	}
 
 	// A new attempt is answered at once, the same way.
-	stream, err = r.client.StreamInvoke(ctx, &pb.InvokeRequest{ToolName: "watch_messages", ConfigJson: cfg})
+	stream, err = r.client.StreamInvoke(ctx, &pb.InvokeRequest{ToolName: "watch_messages", ContextJson: storeCtx})
 	if err != nil {
 		t.Fatal(err)
 	}
 	again, err := stream.Recv()
-	if err != nil || codeOf(again.Error) != contract.NeedsConnectingCode {
+	if err != nil || !isGone(again) {
 		t.Fatalf("second attempt: %v %v", again, err)
 	}
 
@@ -257,8 +368,8 @@ func TestListenerOverTheWire(t *testing.T) {
 
 func TestStreamsEndWhenTheServerStops(t *testing.T) {
 	r := newRig(t)
-	cfg, _ := json.Marshal(map[string]any{contract.StoreKeyName: keyA})
-	stream, err := r.client.StreamInvoke(context.Background(), &pb.InvokeRequest{ToolName: "watch_messages", ConfigJson: cfg})
+	storeCtx := storeContext(r.dir, keyA)
+	stream, err := r.client.StreamInvoke(context.Background(), &pb.InvokeRequest{ToolName: "watch_messages", ContextJson: storeCtx})
 	if err != nil {
 		t.Fatal(err)
 	}

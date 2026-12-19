@@ -12,7 +12,8 @@ agent:
     verstößt und ein kleines Risiko einer Sperre mit sich bringt. Die
     Einzelheiten erfährst du vor dem Verknüpfen.
 
-# Was eine Person vor dem Verknüpfen sehen muss.
+# Was eine Person vor dem Verknüpfen sehen muss.  Der Container zeigt
+# denselben Text im Verbinden-Schritt über dem Feld für die Telefonnummer.
 notice:
   title: Bevor du WhatsApp verknüpfst
   points:
@@ -28,15 +29,6 @@ capabilities:
       about:
         display_name: Über diesen Skill
         description: Was der Skill ist, was er nie tut und was du vor dem Verknüpfen wissen solltest.
-      link_start:
-        display_name: WhatsApp verknüpfen
-        description: Verknüpft dein WhatsApp-Konto mit einem Code, den du auf deinem Telefon eingibst.
-      link_status:
-        display_name: Verknüpfung prüfen
-        description: Ob WhatsApp verknüpft ist, und wenn nicht, warum.
-      unlink:
-        display_name: WhatsApp trennen
-        description: Entfernt das verknüpfte Gerät und löscht alles, was dieser Skill gespeichert hat.
       watch_messages:
         display_name: WhatsApp im Blick behalten
         description: Meldet neue Nachrichten, sobald sie ankommen, damit Selu WhatsApp im Blick behält.
@@ -73,14 +65,6 @@ capabilities:
 
 approval:
   tools:
-    whatsapp__link_start:
-      label: WhatsApp verknüpfen
-      message: Ich möchte dein WhatsApp-Konto mit deinem Selu verknüpfen.
-      done: WhatsApp um einen Verknüpfungscode gebeten
-    whatsapp__unlink:
-      label: WhatsApp trennen
-      message: Ich möchte die WhatsApp-Verknüpfung entfernen und alles löschen, was davon gespeichert ist.
-      done: WhatsApp getrennt
     whatsapp__send_message:
       label: WhatsApp-Nachricht senden
       message: Ich möchte diese WhatsApp-Nachricht für dich senden.

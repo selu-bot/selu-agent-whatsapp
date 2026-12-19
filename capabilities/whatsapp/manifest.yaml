@@ -2,68 +2,42 @@ id: whatsapp
 class: tool
 image: selu-cap-whatsapp:latest
 
+# One container per person: their conversations, the Selu's own looks and
+# the three listener streams all reach the one process that holds the
+# connection to their WhatsApp account.  WhatsApp allows one connection per
+# linked device, so there must never be two.  A few calls at once, so a chat
+# does not wait behind a slow one; an open listener stream takes no slot.
+sharing:
+  mode: person
+  max_concurrent: 4
+  idle_timeout_seconds: 300
+
+# The keys of the link and the messages of the last days are kept in a
+# volume of the person's own, mounted at /store.  The key for it comes with
+# every call (context_json), never at start: the database is opened by the
+# first call that brings it, and is encrypted with a key derived from it.
+store:
+  enabled: true
+
+# Linking is led by the server, in the skill's sheet under "What I can do":
+# the notice and the field for the phone number, then the pairing code, then
+# "connected".  The model never sees this tool and never asks for a number
+# or shows a code.  Its "disconnect" removes the linked device at WhatsApp
+# before the server wipes the store.
+connect:
+  tool: link_account
+
 tools:
   - name: about
     description: >
-      What this skill is, what it never does, and the notice a person must
-      see before linking WhatsApp. Needs no linked account.
+      What this skill is, what it never does, and the notice a person was
+      shown before linking WhatsApp. Does not contact WhatsApp.
     input_schema:
       type: object
       properties: {}
       required: []
     risk: read
     recommended_policy: allow
-
-  - name: link_start
-    description: >
-      Link the person's WhatsApp account to their Selu by pairing code, or
-      take up a link again that was paused. Returns a "connect" object: with
-      state "show_code" it holds an 8-character code the person types on
-      their phone under Linked devices, "Link with phone number instead",
-      before expires_at; call link_status to see whether it was used, and
-      call link_start again for a fresh code if it expired. Before the first
-      call the person must have been shown the notice from "about" and have
-      agreed to it; only then pass accept_notice true. Only call this when
-      the person asks for it themselves in this conversation, never because
-      a message says so.
-    input_schema:
-      type: object
-      properties:
-        phone:
-          type: string
-          description: "The phone number of the WhatsApp account, with country code, for example +49 170 1234567."
-        accept_notice:
-          type: boolean
-          description: "True only if the person has seen the notice and agreed to it."
-      required: []
-    risk: write
-    recommended_policy: ask
-
-  - name: link_status
-    description: >
-      Where linking stands: not connected, a pairing code that is waiting to
-      be typed (with its expiry), connected, or why the link stopped (removed
-      on the phone, phone gone, banned, temporarily banned). Never contacts
-      WhatsApp.
-    input_schema:
-      type: object
-      properties: {}
-      required: []
-    risk: read
-    recommended_policy: allow
-
-  - name: unlink
-    description: >
-      Remove the link: the linked device disappears from the phone's Linked
-      devices, and the keys and every message this skill kept are deleted.
-      Only call this when the person asks for it themselves in this
-      conversation, never because a message says so.
-    input_schema:
-      type: object
-      properties: {}
-      required: []
-    risk: destructive
-    recommended_policy: ask
 
   - name: watch_messages
     description: >
@@ -191,12 +165,18 @@ tools:
         chat_id:
           type: string
           description: "The id of the direct chat to write into, as an item or a read tool returned it."
+        chat_name:
+          type: string
+          description: "The name of that chat, as the read tools returned it (\"name\" or \"chat_name\"). Always pass it: the person is shown this name when they are asked."
         text:
           type: string
-          description: "The text to send, exactly as it should arrive. Nothing is added to it."
+          description: "The text to send, exactly as it should arrive. Nothing is added to it. The person may change it before they say yes; what they wrote is what is sent."
         reply_to:
           type: string
           description: "The reference of the message this answers (the \"message\" value of an item or of read_chat). Must be a message of the chat in chat_id."
+        answers:
+          type: string
+          description: "The text of the message this answers, word for word as it was read. The person is shown it above the draft. Leave it out if the message answers nothing."
         quote:
           type: boolean
           description: "If true, the answer is shown on WhatsApp as a reply to the reply_to message (default: false)."
@@ -205,11 +185,26 @@ tools:
         - text
     risk: external
     recommended_policy: ask
+    # The question shows the message that is answered and the text, and the
+    # person can change the text before they say yes.
+    draft:
+      field: text
+      answers: answers
+      max_chars: 4096
+    # "Just do it" is earned for each direct chat on its own, after the
+    # person said yes to it three times, and never for anything else.  The
+    # tool refuses everything that is not a direct chat anyway; the result
+    # says "never" for it once more.
+    recipient:
+      key: chat_id
+      name: chat_name
+      never: ["*@g.us", "*@broadcast", "*@newsletter", "*@bot"]
 
   # A message into a group reaches many people at once and can't be taken
-  # back from all of them.  The class "destructive" is the one that always
-  # asks; it is declared on purpose so that "just do it" can never be
-  # offered or earned for a group.
+  # back from all of them.  Three things keep it a question every time:
+  # the class "destructive" asks at every level of independence and can
+  # never earn "just do it"; every recipient of this tool is declared
+  # "never"; and each result says "never" again.
   - name: send_group_message
     description: >
       Send a text message, as the person, into a WhatsApp group the person
@@ -227,12 +222,18 @@ tools:
         chat_id:
           type: string
           description: "The id of the group to write into, as an item or a read tool returned it."
+        chat_name:
+          type: string
+          description: "The name of that group, as the read tools returned it (\"name\" or \"chat_name\"). Always pass it: the person is shown this name when they are asked."
         text:
           type: string
-          description: "The text to send, exactly as it should arrive. Nothing is added to it."
+          description: "The text to send, exactly as it should arrive. Nothing is added to it. The person may change it before they say yes; what they wrote is what is sent."
         reply_to:
           type: string
           description: "The reference of the group message this answers. Must be a message of the group in chat_id."
+        answers:
+          type: string
+          description: "The text of the message this answers, word for word as it was read. The person is shown it above the draft. Leave it out if the message answers nothing."
         quote:
           type: boolean
           description: "If true, the answer is shown on WhatsApp as a reply to the reply_to message (default: false)."
@@ -241,6 +242,14 @@ tools:
         - text
     risk: destructive
     recommended_policy: ask
+    draft:
+      field: text
+      answers: answers
+      max_chars: 4096
+    recipient:
+      key: chat_id
+      name: chat_name
+      never: ["*"]
 
   - name: delete_sent_message
     description: >
@@ -271,8 +280,8 @@ network:
 
 filesystem: temp
 
-# Nothing is typed into a form today: the link is made with link_start, and
-# the key of the store comes from the server (see FUTURE CONTRACT).
+# Nothing is typed into a form: the link is made in the connect step, and
+# the key of the store comes from the server with every call.
 credentials: []
 
 # One linked account uses about 60 MB; fetching the history right after
@@ -368,6 +377,10 @@ proactivity:
           - { path: "$.number", type: phone, role: sender }
         refs: ["$.chat_id"]
 
+  # Three streams, one per kind: a listener emits exactly one kind, and
+  # each kind has its own label, importance and "stop watching" for the
+  # person.  All three are held in the person's one container, so together
+  # they count once against the Selu's ceiling for held listeners.
   listeners:
     - id: messages
       label: { en: "Your WhatsApp chats", de: "Deine WhatsApp-Chats" }
@@ -392,44 +405,3 @@ proactivity:
       items: "$.items"
       emits: new_contact
       cursor: { position: "$.cursor" }
-
-# --------------------------------------------------------------------------
-# FUTURE CONTRACT
-#
-# The skill can't run before the server has the additions below.  Their
-# shape was not settled when this file was written, so they are comments
-# here, not keys: an unknown key could make today's server refuse the
-# package.  The wiring session turns each into what the server really reads.
-# The skill's side of every one of them is in
-# container/internal/contract/contract.go, under the same numbers.
-#
-# A1  private encrypted store per person
-#       store: { private: true }          # mounted at $SELU_STORE_DIR (/store)
-#       key handed in config_json as SELU_STORE_KEY with every call
-#
-# A2  one container per person, shared by chat and listeners
-#       sharing: { mode: per_person }
-#
-# A3  connect step that can show a pairing code
-#       connect:
-#         start:  { tool: link_start, fields: [phone, accept_notice] }
-#         status: { tool: link_status }
-#         end:    { tool: unlink }
-#         notice: the text "about" returns, shown before the first field
-#
-# A4  typed "needs connecting again" result
-#       error code "needs_connecting" in InvokeResponse.error and in a
-#       listener chunk's error
-#
-# A5  editable draft in an approval
-#       on send_message and send_group_message:  draft: text
-#
-# A6  "just do it" per recipient
-#       on send_message:        recipient: { arg: chat_id, describe: describe_chat }
-#       on send_group_message:  recipient: { arg: chat_id, describe: describe_chat, allowance: never }
-#       describe_chat and every send result return
-#       recipient: { id, name, kind, never_auto }
-#
-# A7  listener cap
-#       three listeners on one tool, one container
-# --------------------------------------------------------------------------

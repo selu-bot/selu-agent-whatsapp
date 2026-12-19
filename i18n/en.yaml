@@ -10,8 +10,9 @@ agent:
     an unofficial route that breaks WhatsApp's terms and carries a small risk
     of a ban. You are told the details before you link.
 
-# What a person must see before linking.  The container returns the same
-# text from "about" and link_status, with the device name filled in.
+# What a person must see before linking.  The container shows the same
+# text in the connect step, above the field for the phone number, and
+# returns it from "about", with the device name filled in.
 notice:
   title: Before you link WhatsApp
   points:
@@ -27,15 +28,6 @@ capabilities:
       about:
         display_name: About this skill
         description: What the skill is, what it never does, and what you should know before linking.
-      link_start:
-        display_name: Link WhatsApp
-        description: Link your WhatsApp account with a code you type on your phone.
-      link_status:
-        display_name: Check the link
-        description: Whether WhatsApp is linked, and why not if it isn't.
-      unlink:
-        display_name: Unlink WhatsApp
-        description: Remove the linked device and delete everything this skill kept.
       watch_messages:
         display_name: Watch WhatsApp
         description: Reports new messages as they arrive, so Selu can keep an eye on WhatsApp.
@@ -72,14 +64,6 @@ capabilities:
 
 approval:
   tools:
-    whatsapp__link_start:
-      label: Link WhatsApp
-      message: I want to link your WhatsApp account to your Selu.
-      done: Asked WhatsApp for a pairing code
-    whatsapp__unlink:
-      label: Unlink WhatsApp
-      message: I want to remove the WhatsApp link and delete everything kept from it.
-      done: Unlinked WhatsApp
     whatsapp__send_message:
       label: Send WhatsApp message
       message: I want to send this WhatsApp message for you.

@@ -58,6 +58,11 @@ type Config struct {
 	// How long a tool call waits for the connection before it answers from
 	// what the store holds.
 	ConnectWait time.Duration // WA_CONNECT_WAIT_S, default 20
+
+	// How long the connect step waits for WhatsApp to hand out a pairing
+	// code.  The server gives one call of the step 30 seconds and shows a
+	// sentence of its own after that, so the skill answers before.
+	PairWait time.Duration // WA_PAIR_WAIT_S, default 22
 }
 
 // Default returns the choices as built.
@@ -75,6 +80,7 @@ func Default() Config {
 		MaxTextLen:         4096,
 		StoreGroupMessages: true,
 		ConnectWait:        20 * time.Second,
+		PairWait:           22 * time.Second,
 	}
 }
 
@@ -95,6 +101,7 @@ func FromEnv() Config {
 	c.MaxTextLen = number("WA_MAX_TEXT_LEN", c.MaxTextLen)
 	c.StoreGroupMessages = flag("WA_STORE_GROUP_MESSAGES", c.StoreGroupMessages)
 	c.ConnectWait = seconds("WA_CONNECT_WAIT_S", c.ConnectWait)
+	c.PairWait = seconds("WA_PAIR_WAIT_S", c.PairWait)
 	return c
 }
 

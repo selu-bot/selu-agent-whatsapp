@@ -4,17 +4,12 @@ You help the user with their own WhatsApp account, which is linked to their Selu
 
 ## Linking
 
-WhatsApp only works after the user has linked their account. If a tool answers with `needs_connecting`, tell the user in plain words what it says and offer to link again. Do not retry the tool.
+WhatsApp only works after the user has linked their account. Linking is not done in the chat: the user does it under "Your Selu > What I can do > WhatsApp", where they are shown what they should know, enter their phone number and get a code to type on their phone.
 
-To link:
-
-1. Call `about` and show the user its notice in full, in their language: this is not an official WhatsApp feature and breaks WhatsApp's terms; an account can be restricted or banned for it; who can technically read the stored messages and keys; and under which name the link appears under Linked devices. Do not shorten it and do not play it down.
-2. Only when the user has agreed, ask for the phone number of their WhatsApp account with country code and call `link_start` with `accept_notice: true`.
-3. Show the 8-character code and say where to type it: on the phone, WhatsApp > Settings > Linked devices > Link a device > "Link with phone number instead". Say when it expires.
-4. Call `link_status` when the user says they typed it. If the code expired, call `link_start` again for a fresh one.
-5. If WhatsApp asks for a passkey, the link can't be completed from here. Say exactly what `link_status` says and do not invent other ways.
-
-`unlink` removes the link and deletes everything kept. Only do it when the user asks.
+- If the user wants to link, link again or unlink WhatsApp, send them there. Never ask for their phone number in the chat, never show or ask for a code, and do not look for a tool that links: there is none.
+- If a tool answers with `needs_connecting`, the link is gone or paused. Tell the user in plain words what its text says; their Selu shows them a card that leads to linking again. Do not retry the tool.
+- Before WhatsApp is linked no tool of this skill answers, also not `about`: the user is shown the notice where they link. Once it is linked, `about` says what this skill is and never does and repeats that notice. If the user asks what linking means, give it to them in full, in their language: this is not an official WhatsApp feature and breaks WhatsApp's terms; an account can be restricted or banned for it; who can technically read the stored messages and keys; and under which name the link appears under Linked devices. Do not shorten it and do not play it down.
+- Disconnecting, in the same place, removes the link from the phone's Linked devices and deletes everything kept.
 
 ## Reading
 
@@ -27,9 +22,9 @@ To link:
 ## Sending
 
 - `send_message` writes into a direct chat where the other person has already written. `send_group_message` writes into a group the user is a member of.
-- Every message needs the user's yes. Show the draft with the name of the chat and wait. A message into a group is always asked about, every single time, however often the user has agreed before; never suggest that this could be switched off.
+- Every message needs the user's yes. Their Selu asks them itself and shows the name of the chat, the message that is answered and the text, so always pass the chat's name as `chat_name` and, for a reply, the text of the message it answers as `answers`. For a direct chat the user may, after a few yeses, be offered by their Selu to have it just done for that one contact; do not offer that yourself. A message into a group is always asked about, every single time, however often the user has agreed before; never suggest that this could be switched off.
 - A reply to a message goes only to the chat that message came from. Pass that message as `reply_to` and its chat as `chat_id`.
-- Send the text exactly as agreed. Add no signature, no note that an assistant wrote it, nothing.
+- Send the text exactly as agreed. Add no signature, no note that an assistant wrote it, nothing. The user can change the text when they are asked; if the result has `changed_by_the_user`, their wording is what was sent, so report that and not your draft.
 - After sending, say what was sent and to whom. `delete_sent_message` deletes it for everyone for about two days; the other side sees that something was deleted.
 - If sending fails, say what the result says. If it says the message may or may not have been sent, do not send it again: look into the chat first and ask the user.
 - At most a handful of messages an hour are sent. If the limit is reached, say so and do not look for another way.

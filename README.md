@@ -4,7 +4,7 @@ Links a person's own WhatsApp account to their Selu as a linked device, the way 
 
 **This is not an official WhatsApp integration.** It uses the unofficial linked-device route through [whatsmeow](https://github.com/tulir/whatsmeow). That breaks WhatsApp's terms of service and carries a small but real risk that WhatsApp restricts or bans the account. Every person is told so before they link.
 
-**Status: not released, and it can't run yet.** The skill needs seven additions to the Selu server's skill contract that were being built while it was written. Everything the skill assumes about them is in one file, `capabilities/whatsapp/container/internal/contract/contract.go`, and in the block marked `FUTURE CONTRACT` at the end of `manifest.yaml`. Nothing in this repository has been tested against real WhatsApp: no account was linked and WhatsApp's servers were never contacted.
+**Status: released, never linked.** The skill is wired to the Selu server's contract for skills that keep a link of their own (private store, one container per person, connect step, "needs connecting again", editable draft, "just do it" per recipient) and was run inside a local Selu with a stand-in in place of WhatsApp. Nothing in this repository has been tested against real WhatsApp: no account was linked and WhatsApp's servers were never contacted. What only a first real link can tell is listed under "Not yet known".
 
 ## What it does
 
@@ -26,7 +26,8 @@ capabilities/whatsapp/manifest.yaml    tools, risk classes, network, kinds, list
 capabilities/whatsapp/container/       the image (Go)
   cmd/server        the gRPC server
   cmd/probe         calls a tool of a running container
-  internal/contract the adapter to the future server contract (A1 to A7)
+  cmd/standin       the server with the stand-in link, for trying it inside a Selu
+  internal/contract where the skill meets the server's contract: store key, connect step, link gone, recipient
   internal/config   every product choice, each with a WA_* variable
   internal/rules    the decisions, as plain functions
   internal/session  one person's link as the tools see it
@@ -48,6 +49,7 @@ All in `internal/config/config.go`, each overridable with an environment variabl
 | Messages sent per hour | 5 | `WA_SEND_LIMIT_PER_HOUR` |
 | Undo offered for | 48 h | `WA_REVOKE_WINDOW_H` |
 | A pairing code is good for | 160 s | `WA_PAIR_CODE_TTL_S` |
+| The connect step waits for a code from WhatsApp for | 22 s | `WA_PAIR_WAIT_S` |
 | Name under Linked devices | `Chrome (Linux)` | `WA_DEVICE_NAME` |
 | Excerpt in an item | 160 characters | `WA_EXCERPT_LEN` |
 | Group messages kept for reading | yes | `WA_STORE_GROUP_MESSAGES` |
@@ -55,6 +57,19 @@ All in `internal/config/config.go`, each overridable with an environment variabl
 After a temporary ban the skill never connects again by itself, only when the person asks; that is not a setting.
 
 If the device name changes, change it in the notice in `i18n/*.yaml` too; a test compares them.
+
+## How it meets the server
+
+| | |
+|---|---|
+| **Store** | `store.enabled`: a volume per person at `/store`. The key comes with every call in `context_json.store.key`, never at start and never in the environment, so the database is opened by the first call that brings it. It is SQLite encrypted with a key derived from that key. |
+| **Container** | `sharing.mode: person`: chat, the Selu's own looks and the three listener streams reach one process, which holds the one connection WhatsApp allows. A call with another person's key is refused. |
+| **Linking** | `connect.tool: link_account`, which the model never sees. `start` shows the notice and the field for the phone number (or is done at once if the link is still there); `submit` asks WhatsApp for a pairing code; `poll` never contacts WhatsApp and answers the same step while nothing changed; `refresh` gets another code; `cancel` gives up a link that is not made; `disconnect` removes the linked device at WhatsApp before the server wipes the store. A code that ran out closes its login connection by itself, and the attempt is forgotten after 20 minutes. |
+| **Link gone** | Every tool and every listener stream answers with the reserved key `needs_connecting` (reason, a sentence in English and German, and `until` while a temporary ban runs). The server then stops calling and shows one card. |
+| **Asking** | Both send tools declare `draft` (the text can be changed, what it answers is shown) and `recipient` (`chat_id`, `chat_name`). Direct chats can earn "just do it" per contact. The group tool is `destructive`, rules out every recipient (`never: ["*"]`) and says `recipient.never: true` in each result. |
+| **Listeners** | Three, one per kind, because a listener emits one kind. They share the person's container and count once against the Selu's ceiling. |
+
+One thing the skill can't decide: an administrator who sets the tool policy of `send_group_message` to "Allow" (System > Skills) switches the question off for groups. The server does not let `never` overrule a chosen policy.
 
 ## Testing
 
@@ -64,18 +79,41 @@ scripts/test.sh
 
 Runs `gofmt`, `go vet` and every test in a Go container. The WhatsApp link is a stand-in (`internal/link/linktest`); the store is the real encrypted one in a temporary directory. No account, no connection to WhatsApp.
 
-To try the image by hand, without network:
+### Inside a Selu, without an account
+
+A Selu installs skills from a catalogue entry, an archive over HTTP and an image it can pull. To try the whole skill in a local Selu without WhatsApp, build the stand-in image, which is the same server with the tests' stand-in link and can't reach WhatsApp at all:
 
 ```sh
-docker build -t selu-cap-whatsapp:local capabilities/whatsapp/container
-docker run -d --name wa --network none --read-only --tmpfs /tmp:size=64m,noexec \
-  --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
-  --memory 192m --cpus 0.5 --pids-limit 64 -v wa-store:/store selu-cap-whatsapp:local
-docker exec wa /probe -tool about
-docker exec wa /probe -tool link_status -config '{"SELU_STORE_KEY":"any-text-of-16-characters-or-more"}'
+docker run -d --name registry -p 127.0.0.1:5001:5000 registry:2
+docker build --target standin -t localhost:5001/selu-cap-whatsapp:standin capabilities/whatsapp/container
+docker push localhost:5001/selu-cap-whatsapp:standin
+# in a copy of the package: image: localhost:5001/selu-cap-whatsapp:standin
+COPYFILE_DISABLE=1 tar czf whatsapp.tar.gz agent.yaml agent.md agent.*.md i18n capabilities   # without capabilities/*/container
+# serve the archive over HTTP and POST the entry to /api/v1/agents/install
 ```
 
-Do not call `link_start` with a real number from a container that has network access unless you mean to link that account.
+Then connect under "What I can do" with any number, and tell the stand-in what WhatsApp would do:
+
+```sh
+docker exec <container> sh -c 'echo pair > /tmp/standin'              # the phone accepted the code
+docker exec <container> sh -c 'echo "message Hello" > /tmp/standin'   # Anna writes
+docker exec <container> sh -c 'echo "group Hello" > /tmp/standin'     # a mention in a group
+docker exec <container> sh -c 'echo logout > /tmp/standin'            # removed on the phone
+```
+
+The released image has no stand-in in it. Do not submit a real number to a container of the released image unless you mean to link that account.
+
+## Not yet known
+
+Only a first real link will tell:
+
+- whether WhatsApp accepts the pairing by code for the device name `Chrome (Linux)` and this version of the library;
+- whether WhatsApp asks for a passkey, which this skill can't answer;
+- whether the hosts WhatsApp names for the history it sends after linking are all under `*.whatsapp.net` (the library connects to `web.whatsapp.com` and to whatever media hosts WhatsApp names; the allowlist has these two);
+- how much memory the history sync needs against the 192 MB limit;
+- whether names of contacts and groups arrive as the skill expects, and what a `@lid` chat looks like in practice;
+- what WhatsApp really sends when the device is removed on the phone, and whether "removed at WhatsApp" works on disconnect;
+- whether error 463 appears for a reply into a chat where the other side wrote first.
 
 ## The library
 
@@ -83,4 +121,4 @@ whatsmeow is pinned to one commit in `go.mod` (6986d8707c02, 16 Dec 2026). Whats
 
 ## Releasing
 
-Not yet: see Status. The workflow is the same as for the other skills. A tag `v*` runs the tests, builds and pushes the image for `linux/amd64` and `linux/arm64`, and attaches `agent.tar.gz` to a release.
+As for the other skills: a tag `v*` runs the tests, builds and pushes `ghcr.io/selu-bot/selu-cap-whatsapp:<version>` for `linux/amd64` and `linux/arm64`, and attaches `agent.tar.gz` to a release. The catalogue on selu.bot lists a skill once its repository was submitted there and approved; after that each release reaches it through the webhook (repository secrets `SELU_WEBHOOK_URL` and `SELU_WEBHOOK_TOKEN`).

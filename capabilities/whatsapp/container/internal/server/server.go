@@ -61,14 +61,15 @@ func (s *Server) Close() {
 	}
 }
 
-// sessionFor returns the one session of this process, opening the store
-// with the key the call brought.  A call with another person's key is
-// refused: this process holds one person's link.
-func (s *Server) sessionFor(ctx context.Context, cfgJSON map[string]any) (*session.Session, error) {
-	access, err := contract.StoreAccess(cfgJSON)
+// sessionFor returns the one session of this process.  The key of the
+// store comes with every call and never at start, so the store is opened
+// here, by the first call that brings one.  A call with another person's
+// key is refused: this process holds one person's link.
+func (s *Server) sessionFor(ctx context.Context, contextJSON []byte) (*session.Session, error) {
+	access, err := contract.StoreAccess(contextJSON)
 	if err != nil {
 		return nil, contract.Fail("store_unavailable",
-			"WhatsApp can't be used on this Selu yet: it does not hand this skill a private store for the keys of the link.")
+			"This call came without the key of the private store, so WhatsApp can't be used with it.")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -155,13 +156,12 @@ func decode(raw []byte) (map[string]any, bool) {
 	return out, true
 }
 
-// Tools is every tool this capability has.  The manifest lists the same
-// names; a test compares the two.
+// Tools is every tool the Selu can call.  The manifest lists the same
+// names; a test compares the two.  The connect tool is not among them:
+// only the server calls it.
 var Tools = []string{
 	"about",
-	contract.ConnectStartTool, contract.ConnectStatusTool, contract.ConnectEndTool,
-	"watch_messages", "get_message", "read_chat", "list_chats", "find_chat",
-	contract.RecipientResolveTool,
+	"watch_messages", "get_message", "read_chat", "list_chats", "find_chat", "describe_chat",
 	rules.ToolSendDirect, rules.ToolSendGroup, "delete_sent_message",
 }
 
@@ -187,28 +187,24 @@ func (s *Server) about() map[string]any {
 	}
 }
 
-func (s *Server) call(ctx context.Context, tool string, a args, cfgJSON map[string]any) (any, error) {
+func (s *Server) call(ctx context.Context, tool string, a args, contextJSON []byte) (any, error) {
 	if tool == "about" {
 		return s.about(), nil
 	}
-	known := false
+	known := tool == contract.ConnectTool
 	for _, t := range Tools {
 		known = known || t == tool
 	}
 	if !known {
 		return nil, contract.Fail("unknown_tool", "Unknown tool: %s.", tool)
 	}
-	sess, err := s.sessionFor(ctx, cfgJSON)
+	sess, err := s.sessionFor(ctx, contextJSON)
 	if err != nil {
 		return nil, err
 	}
 	switch tool {
-	case contract.ConnectStartTool:
-		return sess.LinkStart(ctx, a.text("phone"), a.flag("accept_notice"))
-	case contract.ConnectStatusTool:
-		return sess.LinkStatus(), nil
-	case contract.ConnectEndTool:
-		return sess.Unlink(ctx)
+	case contract.ConnectTool:
+		return sess.Link(ctx, contract.ReadConnectCall(a))
 	case "watch_messages":
 		return sess.Poll(ctx, a.text("kind"), a.text("cursor"))
 	case "get_message":
@@ -219,7 +215,7 @@ func (s *Server) call(ctx context.Context, tool string, a args, cfgJSON map[stri
 		return sess.ListChats(ctx, a.number("limit"))
 	case "find_chat":
 		return sess.FindChat(ctx, a.text("query"), a.number("limit"))
-	case contract.RecipientResolveTool:
+	case "describe_chat":
 		return sess.DescribeChat(ctx, a.text("chat_id"))
 	case rules.ToolSendDirect, rules.ToolSendGroup:
 		return sess.Send(ctx, tool, session.SendArgs{
@@ -236,15 +232,19 @@ func (s *Server) call(ctx context.Context, tool string, a args, cfgJSON map[stri
 
 // Invoke runs one tool call.
 func (s *Server) Invoke(ctx context.Context, req *pb.InvokeRequest) (*pb.InvokeResponse, error) {
-	a, ok1 := decode(req.GetArgsJson())
-	cfgJSON, ok2 := decode(req.GetConfigJson())
-	if !ok1 || !ok2 {
+	a, ok := decode(req.GetArgsJson())
+	if !ok {
 		return &pb.InvokeResponse{Error: "invalid_arguments: The tool arguments are not valid JSON."}, nil
 	}
 	// Under the server's limit for one call.
 	ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
 	defer cancel()
-	result, err := s.call(ctx, req.GetToolName(), a, cfgJSON)
+	result, err := s.call(ctx, req.GetToolName(), a, req.GetContextJson())
+	// The link is gone: a successful result with the reserved key, so the
+	// server stops calling and asks the person to link again.
+	if gone, ok := contract.AsGone(err); ok {
+		result, err = gone.Result(), nil
+	}
 	if err != nil {
 		var f *contract.Failure
 		if !errors.As(err, &f) {
@@ -271,12 +271,11 @@ func (s *Server) StreamInvoke(req *pb.InvokeRequest, stream pb.Capability_Stream
 		}
 		return stream.Send(&pb.InvokeChunk{Data: resp.GetResultJson(), Done: true})
 	}
-	a, ok1 := decode(req.GetArgsJson())
-	cfgJSON, ok2 := decode(req.GetConfigJson())
-	if !ok1 || !ok2 {
+	a, ok := decode(req.GetArgsJson())
+	if !ok {
 		return stream.Send(&pb.InvokeChunk{Error: "invalid_arguments: The tool arguments are not valid JSON.", Done: true})
 	}
-	sess, err := s.sessionFor(ctx, cfgJSON)
+	sess, err := s.sessionFor(ctx, req.GetContextJson())
 	if err == nil {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -294,6 +293,12 @@ func (s *Server) StreamInvoke(req *pb.InvokeRequest, stream pb.Capability_Stream
 			}
 			return stream.Send(&pb.InvokeChunk{Data: body})
 		})
+	}
+	if gone, ok := contract.AsGone(err); ok {
+		// The last chunk says the link is gone; the server lets the stream
+		// go and does not open it again until the person linked again.
+		body, _ := json.Marshal(gone.Result())
+		return stream.Send(&pb.InvokeChunk{Data: body, Done: true})
 	}
 	if err != nil {
 		var f *contract.Failure

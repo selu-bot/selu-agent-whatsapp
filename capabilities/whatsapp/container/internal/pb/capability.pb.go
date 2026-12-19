@@ -38,7 +38,14 @@ type InvokeRequest struct {
 	// Capabilities that manage stateful resources (e.g. browser tabs) use this
 	// to isolate state per thread, so multiple threads sharing one container
 	// don't interfere with each other.
-	ThreadId      string `protobuf:"bytes,6,opt,name=thread_id,json=threadId,proto3" json:"thread_id,omitempty"`
+	ThreadId string `protobuf:"bytes,6,opt,name=thread_id,json=threadId,proto3" json:"thread_id,omitempty"`
+	// JSON-encoded things the orchestrator tells the container about this
+	// call. Empty unless the manifest opted into something that needs it.
+	//   "store": { "path": "/store", "key": "<base64, 32 bytes>" }
+	//       with `store.enabled: true`: where this person's private store is
+	//       mounted and the key to encrypt it with. The key is derived for
+	//       this person and capability alone and is only ever sent here.
+	ContextJson   []byte `protobuf:"bytes,7,opt,name=context_json,json=contextJson,proto3" json:"context_json,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -113,6 +120,13 @@ func (x *InvokeRequest) GetThreadId() string {
 		return x.ThreadId
 	}
 	return ""
+}
+
+func (x *InvokeRequest) GetContextJson() []byte {
+	if x != nil {
+		return x.ContextJson
+	}
+	return nil
 }
 
 type InvokeResponse struct {
@@ -564,7 +578,7 @@ var File_capability_proto protoreflect.FileDescriptor
 
 const file_capability_proto_rawDesc = "" +
 	"\n" +
-	"\x10capability.proto\x12\x12selu.capability.v1\"\xcb\x01\n" +
+	"\x10capability.proto\x12\x12selu.capability.v1\"\xee\x01\n" +
 	"\rInvokeRequest\x12\x1b\n" +
 	"\ttool_name\x18\x01 \x01(\tR\btoolName\x12\x1b\n" +
 	"\targs_json\x18\x02 \x01(\fR\bargsJson\x12\x1f\n" +
@@ -573,7 +587,8 @@ const file_capability_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x04 \x01(\tR\tsessionId\x12#\n" +
 	"\rcapability_id\x18\x05 \x01(\tR\fcapabilityId\x12\x1b\n" +
-	"\tthread_id\x18\x06 \x01(\tR\bthreadId\"G\n" +
+	"\tthread_id\x18\x06 \x01(\tR\bthreadId\x12!\n" +
+	"\fcontext_json\x18\a \x01(\fR\vcontextJson\"G\n" +
 	"\x0eInvokeResponse\x12\x1f\n" +
 	"\vresult_json\x18\x01 \x01(\fR\n" +
 	"resultJson\x12\x14\n" +

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"selu-agent-whatsapp/internal/config"
@@ -20,13 +21,36 @@ import (
 	"selu-agent-whatsapp/internal/store"
 )
 
-// Notice is what a person must have seen before linking.  agent.md tells
-// the Selu to show it; link_start refuses until it was accepted.
-const Notice = "Before you link WhatsApp, four things you should know. " +
-	"1. This is not an official WhatsApp feature. Your Selu links itself the way WhatsApp Web does, through an unofficial library. That breaks WhatsApp's terms of service. " +
-	"2. WhatsApp can restrict or ban an account for it. The risk is small for an established number that mostly reads, but it is real, and nobody can rule it out. " +
-	"3. Your messages and the keys of the link are kept encrypted on the machine your Selu runs on. Whoever has access to that machine and its encryption key can read them and could act as your WhatsApp account. The text of messages is also read by the AI model your Selu uses. " +
-	"4. On your phone, under Linked devices, the link appears as \"%s\". You can remove it there at any time."
+// What a person must have seen before linking, point by point.  The
+// connect step shows it above the field for the phone number, in the
+// person's language; "about" returns the English text.  %s is the name the
+// link appears under on the phone.
+var (
+	noticeEN = []string{
+		"Before you link WhatsApp, four things you should know.",
+		"1. This is not an official WhatsApp feature. Your Selu links itself the way WhatsApp Web does, through an unofficial library. That breaks WhatsApp's terms of service.",
+		"2. WhatsApp can restrict or ban an account for it. The risk is small for an established number that mostly reads, but it is real, and nobody can rule it out.",
+		"3. Your messages and the keys of the link are kept encrypted on the machine your Selu runs on. Whoever has access to that machine and its encryption key can read them and could act as your WhatsApp account. The text of messages is also read by the AI model your Selu uses.",
+		"4. On your phone, under Linked devices, the link appears as \"%s\". You can remove it there at any time.",
+	}
+	noticeDE = []string{
+		"Bevor du WhatsApp verknüpfst, vier Dinge, die du wissen solltest.",
+		"1. Das ist keine offizielle WhatsApp-Funktion. Dein Selu verknüpft sich so, wie WhatsApp Web es tut, über eine inoffizielle Bibliothek. Das verstößt gegen die Nutzungsbedingungen von WhatsApp.",
+		"2. WhatsApp kann ein Konto dafür einschränken oder sperren. Für eine etablierte Nummer, die vor allem liest, ist das Risiko klein, aber es ist echt, und niemand kann es ausschließen.",
+		"3. Deine Nachrichten und die Schlüssel der Verknüpfung liegen verschlüsselt auf dem Rechner, auf dem dein Selu läuft. Wer Zugriff auf diesen Rechner und seinen Schlüssel hat, kann sie lesen und könnte als dein WhatsApp-Konto handeln. Den Text der Nachrichten liest außerdem das KI-Modell, das dein Selu nutzt.",
+		"4. Auf deinem Telefon erscheint die Verknüpfung unter „Verknüpfte Geräte“ als „%s“. Dort kannst du sie jederzeit entfernen.",
+	}
+)
+
+func notice(points []string, sep, deviceName string) string {
+	return strings.Replace(strings.Join(points, sep), "%s", deviceName, 1)
+}
+
+// NoticeFor is the notice in English with the device name filled in.
+func NoticeFor(deviceName string) string { return notice(noticeEN, " ", deviceName) }
+
+// NoticeForDE is the notice in German with the device name filled in.
+func NoticeForDE(deviceName string) string { return notice(noticeDE, " ", deviceName) }
 
 // Meta keys.
 const (
@@ -49,10 +73,12 @@ type Session struct {
 	mu       sync.Mutex
 	co       *rules.Coalescer
 	pairing  *rules.Pairing
-	pairFail *contract.Failure // why the current pairing can't go on
+	pairFail *contract.Words // why the current pairing can't go on
+	attempt  string          // the connect attempt the server is leading
 	subs     map[int]chan struct{}
 	nextSub  int
 	stopped  chan struct{} // closed and replaced whenever the link stops
+	dialing  atomic.Bool   // a Connect of the link is under way
 	epoch    string
 }
 
@@ -136,14 +162,15 @@ func (s *Session) setStop(reason link.StopReason, until time.Time, detail string
 	}
 }
 
-// usable returns nil if the link can be used, else the typed result that
-// says the person has to connect again.  It never contacts WhatsApp.
+// usable returns nil if the link can be used, else the *contract.Gone
+// that tells the server the person has to link again.  It never contacts
+// WhatsApp.
 func (s *Session) usable() error {
 	if reason, until := s.stopReason(); reason != link.NeverStopped {
-		return contract.NeedsConnecting(rules.StopSentence(reason, until))
+		return rules.Gone(reason, until, s.now())
 	}
 	if !s.ln.Linked() {
-		return contract.NeedsConnecting(rules.StopSentence(link.Unlinked, time.Time{}))
+		return rules.Gone(link.Unlinked, time.Time{}, s.now())
 	}
 	return nil
 }
@@ -154,8 +181,16 @@ func (s *Session) connect(ctx context.Context, wait time.Duration) bool {
 	if s.ln.Connected() {
 		return true
 	}
-	if err := s.ln.Connect(ctx); err != nil {
-		log.Printf("connect: %v", err)
+	// Opening the connection can hang for as long as the network does, and
+	// a call must not: it is opened beside the call, once at a time, and
+	// the call waits for it no longer than wait.
+	if s.dialing.CompareAndSwap(false, true) {
+		go func() {
+			defer s.dialing.Store(false)
+			if err := s.ln.Connect(context.WithoutCancel(ctx)); err != nil {
+				log.Printf("connect: %v", err)
+			}
+		}()
 	}
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
@@ -217,14 +252,19 @@ func (s *Session) Handle(ev any) {
 		s.onCodeRefresh(e.Manual)
 	case link.EvPasskeyRequired:
 		if s.pairing != nil {
-			s.pairFail = contract.Fail("passkey_required",
+			s.pairFail = contract.W(
 				"WhatsApp wants to confirm this link with the passkey of your account. That step needs your own device and can't be done from here, so nothing was linked. "+
-					"WhatsApp does not ask for it every time: asking for a new code later can work. "+
-					"If it keeps asking, the only way known is to remove the passkey on the phone first (WhatsApp > Settings > Account > Passkeys) and create it again after linking; whether that is enough has not been confirmed.")
+					"WhatsApp does not ask for it every time: trying again later can work. "+
+					"If it keeps asking, the only way known is to remove the passkey on the phone first (WhatsApp > Settings > Account > Passkeys) and create it again after linking; whether that is enough has not been confirmed.",
+				"WhatsApp möchte diese Verbindung mit dem Passkey deines Kontos bestätigen. Dieser Schritt braucht dein eigenes Gerät und geht von hier aus nicht, deshalb wurde nichts verbunden. "+
+					"WhatsApp fragt nicht jedes Mal danach: Später noch einmal versuchen kann klappen. "+
+					"Fragt es immer wieder, ist der einzige bekannte Weg, den Passkey zuerst auf dem Handy zu entfernen (WhatsApp > Einstellungen > Konto > Passkeys) und nach dem Verbinden neu anzulegen; ob das reicht, ist nicht bestätigt.")
 		}
 	case link.EvPairFailed:
 		if s.pairing != nil {
-			s.pairFail = contract.Fail("pairing_failed", "The phone accepted the code, but the link could not be completed. Ask for a new code and try again.")
+			s.pairFail = contract.W(
+				"The phone accepted the code, but the link could not be completed. Try again.",
+				"Das Handy hat den Code angenommen, aber die Verbindung kam nicht zustande. Versuch es noch einmal.")
 			log.Printf("pairing failed: %s", e.Detail)
 		}
 	case link.EvPairingClosed:
@@ -361,6 +401,7 @@ func (s *Session) onStopped(e link.EvStopped) {
 func (s *Session) Tick(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.expirePairing(now)
 	reported := false
 	for _, chat := range s.co.Due(now) {
 		if s.report(chat, now) {
@@ -602,7 +643,7 @@ func (s *Session) Watch(ctx context.Context, signal, cursor string, send func(ma
 			if err := s.usable(); err != nil {
 				return err
 			}
-			return contract.NeedsConnecting(rules.StopSentence(link.Unlinked, time.Time{}))
+			return rules.Gone(link.Unlinked, time.Time{}, s.now())
 		case <-wake:
 		}
 		for {
@@ -623,151 +664,324 @@ func (s *Session) Watch(ctx context.Context, signal, cursor string, send func(ma
 
 // ---------------------------------------------------------------- linking
 
-// NoticeFor is the notice with the device name filled in.
-func NoticeFor(deviceName string) string {
-	return strings.Replace(Notice, "%s", deviceName, 1)
+// How long a code that ran out is remembered, so that "Get a new one" still
+// knows the number.  The server gives one attempt 20 minutes.
+const pairingKept = 20 * time.Minute
+
+// The longest disconnect may take: the server waits 20 seconds for it.
+const disconnectLimit = 15 * time.Second
+
+func (s *Session) noticeWords() *contract.Words {
+	accept := contract.W(
+		"If you enter your number and go on, you accept this.",
+		"Wenn du deine Nummer eingibst und weitermachst, bist du damit einverstanden.")
+	return contract.W(
+		notice(noticeEN, "\n\n", s.cfg.DeviceName)+"\n\n"+accept.EN,
+		notice(noticeDE, "\n\n", s.cfg.DeviceName)+"\n\n"+accept.DE)
 }
 
-func (s *Session) notice() string { return NoticeFor(s.cfg.DeviceName) }
-
-func (s *Session) connectedStep() contract.ConnectStep {
-	return contract.ConnectStep{
-		State:      contract.StateConnected,
-		Account:    s.ln.Account(),
-		DeviceName: s.cfg.DeviceName,
-		Message:    "WhatsApp is linked. On the phone it appears under Linked devices as \"" + s.cfg.DeviceName + "\".",
+// noticeStep asks for the phone number under the notice.  problem says
+// what was wrong with the number typed before, if anything was.
+func (s *Session) noticeStep(problem *contract.Words) contract.Step {
+	text := s.noticeWords()
+	if problem != nil {
+		text = contract.W(problem.EN+"\n\n"+text.EN, problem.DE+"\n\n"+text.DE)
+	}
+	return contract.Step{
+		State: contract.StateInput,
+		Title: contract.W("Before you link WhatsApp", "Bevor du WhatsApp verknüpfst"),
+		Text:  text,
+		Fields: []contract.Field{{
+			Name:     "phone",
+			Type:     "phone",
+			Label:    contract.W("Phone number of your WhatsApp account", "Telefonnummer deines WhatsApp-Kontos"),
+			Hint:     contract.W("With country code, for example +49 170 1234567", "Mit Ländervorwahl, zum Beispiel +49 170 1234567"),
+			Required: true,
+		}},
 	}
 }
 
-func (s *Session) codeStep(p *rules.Pairing) contract.ConnectStep {
-	return contract.ConnectStep{
-		State:      contract.StateShowCode,
+func (s *Session) codeStep(p *rules.Pairing) contract.Step {
+	return contract.Step{
+		State: contract.StateShow,
+		Title: contract.W("Type this code on your phone", "Gib diesen Code auf deinem Handy ein"),
+		Text: contract.W(
+			"On the phone, open WhatsApp > Settings > Linked devices > Link a device > \"Link with phone number instead\" and type this code. "+
+				"The link will appear there as \""+s.cfg.DeviceName+"\".",
+			"Öffne auf dem Handy WhatsApp > Einstellungen > Verknüpfte Geräte > Gerät hinzufügen > „Stattdessen mit Telefonnummer verknüpfen“ und gib diesen Code ein. "+
+				"Die Verbindung erscheint dort als „"+s.cfg.DeviceName+"“."),
 		Code:       p.Code,
 		ExpiresAt:  contract.Time(p.ExpiresAt),
-		DeviceName: s.cfg.DeviceName,
-		PollAfterS: 3,
-		Message: "On the phone, open WhatsApp > Settings > Linked devices > Link a device > \"Link with phone number instead\" and type this code. " +
-			"It is good until the time given. The link will appear as \"" + s.cfg.DeviceName + "\".",
+		CanRefresh: true,
+		PollAfterS: 2,
 	}
 }
 
-// LinkStart begins linking by pairing code, or shows the code there is.
-func (s *Session) LinkStart(ctx context.Context, phone string, accepted bool) (map[string]any, error) {
-	reason, until := s.stopReason()
-	now := s.now()
-	switch reason {
-	case link.Outdated:
-		return nil, contract.Fail("update_needed", "%s", rules.StopSentence(reason, until))
-	case link.TempBanned:
-		if !until.IsZero() && now.Before(until) {
-			return nil, contract.Fail("temp_banned", "%s", rules.StopSentence(reason, until))
+func (s *Session) doneStep() contract.Step {
+	return contract.Step{
+		State:   contract.StateDone,
+		Account: s.ln.Account(),
+		Text: contract.W(
+			"WhatsApp is linked. On the phone it appears under Linked devices as \""+s.cfg.DeviceName+"\".",
+			"WhatsApp ist verbunden. Auf dem Handy erscheint es unter „Verknüpfte Geräte“ als „"+s.cfg.DeviceName+"“."),
+	}
+}
+
+var (
+	wordsStartAgain = contract.W(
+		"The code ran out without being used. Start again to get a new one.",
+		"Der Code ist abgelaufen, ohne benutzt zu werden. Fang noch einmal an, um einen neuen zu bekommen.")
+	wordsUnreachable = contract.W(
+		"WhatsApp could not be reached to get a code. Try again later.",
+		"WhatsApp war nicht erreichbar, um einen Code zu holen. Versuch es später noch einmal.")
+	wordsTooManyCodes = contract.W(
+		"WhatsApp says too many codes were asked for. Wait a while before trying again.",
+		"WhatsApp meldet, dass zu viele Codes angefragt wurden. Warte eine Weile, bevor du es noch einmal versuchst.")
+	wordsPhoneInvalid = contract.W(
+		"That is not a phone number WhatsApp accepts. Enter it with the country code, for example +49 170 1234567 instead of 0170 1234567.",
+		"Das ist keine Telefonnummer, die WhatsApp annimmt. Gib sie mit Ländervorwahl ein, zum Beispiel +49 170 1234567 statt 0170 1234567.")
+	wordsStopped = contract.W("Stopped. Nothing was linked.", "Abgebrochen. Es wurde nichts verbunden.")
+)
+
+// Link answers the connect tool: one step of the connect step the server
+// leads the person through.  Everything a person can act on is a step; an
+// error is only what the server asked for wrongly.
+func (s *Session) Link(ctx context.Context, c contract.ConnectCall) (any, error) {
+	switch c.Action {
+	case contract.ActionStart:
+		return s.linkStart(ctx, c.Attempt), nil
+	case contract.ActionSubmit:
+		return s.linkCode(ctx, c.Values["phone"], false), nil
+	case contract.ActionPoll:
+		return s.linkPoll(), nil
+	case contract.ActionRefresh:
+		s.mu.Lock()
+		p := s.pairing
+		s.mu.Unlock()
+		if p == nil {
+			return s.linkPoll(), nil
 		}
+		return s.linkCode(ctx, p.Phone, true), nil
+	case contract.ActionCancel:
+		s.linkCancel(c.Attempt)
+		return contract.Failed(wordsStopped, true), nil
+	case contract.ActionDisconnect:
+		return s.Unlink(ctx), nil
+	}
+	return nil, contract.Fail("unknown_action", "Unknown action of the connect step: %s.", c.Action)
+}
+
+// linkStart begins an attempt: a link that is still there is taken up
+// again, which is the only way a stopped link ever is, and only because
+// the person asked.  Otherwise the notice is shown with the field for the
+// number.  WhatsApp is not contacted for a new link before the number was
+// submitted.
+func (s *Session) linkStart(ctx context.Context, attempt string) contract.Step {
+	reason, until := s.stopReason()
+	switch {
+	case reason == link.Outdated:
+		return contract.Failed(rules.StopWords(reason, until), false)
+	case reason == link.TempBanned && !until.IsZero() && s.now().Before(until):
+		return contract.Failed(rules.StopWords(reason, until), false)
 	}
 	if s.ln.Linked() && (reason == link.NeverStopped || reason == link.TempBanned || reason == link.Replaced || reason == link.Refused) {
-		// The link itself is still there: go on with it instead of pairing
-		// again.  This is the only way a stopped link is ever taken up
-		// again, and only because the person asked.
 		s.mu.Lock()
 		s.setStop(link.NeverStopped, time.Time{}, "")
 		s.mu.Unlock()
 		s.connect(ctx, s.cfg.ConnectWait)
-		if err := s.usable(); err != nil {
-			return nil, err
+		err := s.usable()
+		if err == nil {
+			return s.doneStep()
 		}
-		return contract.ConnectResult(s.connectedStep()), nil
+		if gone, ok := contract.AsGone(err); ok && s.ln.Linked() {
+			// WhatsApp stopped it again; the link itself is still there.
+			return contract.Failed(gone.Text, true)
+		}
+		// The link turned out to be gone: a new one is made.
 	}
-	if !accepted {
-		return nil, contract.Fail("notice_required",
-			"The person has to see this first and agree to it: %s Then call link_start again with accept_notice set to true.", s.notice())
+	s.mu.Lock()
+	s.attempt = attempt
+	s.mu.Unlock()
+	return s.noticeStep(nil)
+}
+
+// linkCode asks WhatsApp for a pairing code for the number and shows it.
+// fresh is the person asking for another code than the one shown.
+func (s *Session) linkCode(ctx context.Context, phone string, fresh bool) contract.Step {
+	if s.ln.Linked() {
+		return s.linkPoll()
 	}
 	digits, fail := rules.NormalizePhone(phone)
 	if fail != nil {
-		return nil, fail
+		return s.noticeStep(wordsPhoneInvalid)
 	}
+	now := s.now()
 
-	// One attempt at a time; the session's own lock is not held while
+	// One request at a time; the session's own lock is not held while
 	// WhatsApp is asked, so events keep flowing.
 	s.linkMu.Lock()
 	defer s.linkMu.Unlock()
 	s.mu.Lock()
-	if s.pairFail == nil && s.pairing.NextCode(digits, now) == rules.PairReuse {
-		step := s.codeStep(s.pairing)
+	old := s.pairing
+	usable := s.pairFail == nil && old != nil && !old.Expired(now) && old.Phone == digits
+	if usable && !fresh && old.NextCode(digits, now) == rules.PairReuse {
+		step := s.codeStep(old)
 		s.mu.Unlock()
-		return contract.ConnectResult(step), nil
+		return step
 	}
-	s.pairing, s.pairFail = nil, nil
+	// Another code on the login connection that is open ends when that
+	// connection does; a new connection gives a code with the full time.
+	sameConnection := usable && fresh && old.ExpiresAt.Sub(now) >= rules.MinCodeLife
+	if !sameConnection {
+		s.pairing = nil
+	}
+	s.pairFail = nil
+	// Submitting the number under the notice is the person's yes to it.
 	s.check(s.st.SetMeta(metaNoticeAt, contract.Time(now)))
 	s.mu.Unlock()
-	// A new login connection gives a code with the full time.
-	s.ln.Disconnect()
-	opened := s.now()
-	code, err := s.ln.PairingCode(ctx, digits, s.cfg.DeviceName, false)
+
+	opened := now
+	if sameConnection {
+		opened = old.OpenedAt
+	} else {
+		s.ln.Disconnect()
+		opened = s.now()
+	}
+	// The server ends a call of the step after 30 seconds with a sentence
+	// of its own; a network that hangs is answered before that, in the
+	// skill's words.  A request that is given up ends by itself: it has the
+	// same deadline.
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.PairWait)
+	defer cancel()
+	type answer struct {
+		code string
+		err  error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		code, err := s.ln.PairingCode(ctx, digits, s.cfg.DeviceName, sameConnection)
+		answered <- answer{code, err}
+	}()
+	var code string
+	var err error
+	select {
+	case a := <-answered:
+		code, err = a.code, a.err
+	case <-ctx.Done():
+		err = &link.Error{Code: link.ErrNotConnected, Detail: "no pairing code in time"}
+	}
 	if err != nil {
+		s.mu.Lock()
+		s.pairing = nil
+		s.mu.Unlock()
 		var le *link.Error
 		if errors.As(err, &le) {
 			switch le.Code {
 			case link.ErrPhoneInvalid:
-				return nil, contract.Fail("phone_invalid", "WhatsApp does not accept this phone number. Enter it with the country code, for example +49 170 1234567.")
+				return s.noticeStep(wordsPhoneInvalid)
 			case link.ErrNameRejected:
-				return nil, contract.Fail("device_name_rejected", "WhatsApp refused the name this link would appear under (\"%s\"). The skill needs an update or another name.", s.cfg.DeviceName)
+				return contract.Failed(contract.W(
+					"WhatsApp refused the name this link would appear under (\""+s.cfg.DeviceName+"\"). The skill needs an update or another name.",
+					"WhatsApp hat den Namen abgelehnt, unter dem diese Verbindung erscheinen würde („"+s.cfg.DeviceName+"“). Der Skill braucht ein Update oder einen anderen Namen."), false)
 			case link.ErrRateLimited:
-				return nil, contract.Fail("whatsapp_rate_limit", "WhatsApp says too many codes were asked for. Wait a while before trying again.")
+				return contract.Failed(wordsTooManyCodes, true)
 			}
 		}
 		log.Printf("pairing code: %v", err)
-		return nil, contract.Fail("whatsapp_unreachable", "WhatsApp could not be reached to get a code. Try again later.")
+		return contract.Failed(wordsUnreachable, true)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.setStop(link.NeverStopped, time.Time{}, "")
-	s.pairing = rules.NewPairing(digits, code, opened, s.cfg.PairCodeTTL)
-	return contract.ConnectResult(s.codeStep(s.pairing)), nil
+	p := rules.NewPairing(digits, code, opened, s.cfg.PairCodeTTL)
+	s.pairing = p
+	return s.codeStep(p)
 }
 
-// LinkStatus says where linking stands.  It never contacts WhatsApp.
-func (s *Session) LinkStatus() map[string]any {
+// linkPoll says where the attempt stands.  It never contacts WhatsApp and
+// answers the same step for as long as nothing changed: a code that ran
+// out stays the same step, the server's clients count down to its end and
+// offer a new one.
+func (s *Session) linkPoll() contract.Step {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	reason, until := s.stopReason()
-	if reason != link.NeverStopped {
-		return contract.ConnectResult(contract.ConnectStep{
-			State:   contract.StateFailed,
-			Reason:  string(reason),
-			Message: rules.StopSentence(reason, until),
-		})
+	switch {
+	case reason != link.NeverStopped:
+		return contract.Failed(rules.StopWords(reason, until), reason != link.Outdated)
+	case s.ln.Linked():
+		return s.doneStep()
+	case s.pairFail != nil:
+		return contract.Failed(s.pairFail, true)
+	case s.pairing != nil:
+		return s.codeStep(s.pairing)
 	}
-	if s.ln.Linked() {
-		step := s.connectedStep()
-		return map[string]any{"connect": step, "online": s.ln.Connected(), "linked_at": s.st.Meta(metaLinkedAt)}
-	}
-	if s.pairFail != nil {
-		return contract.ConnectResult(contract.ConnectStep{State: contract.StateFailed, Reason: s.pairFail.Code, Message: s.pairFail.Message})
-	}
-	if s.pairing != nil {
-		if s.pairing.Expired(s.now()) {
-			return contract.ConnectResult(contract.ConnectStep{
-				State:   contract.StateFailed,
-				Reason:  "code_expired",
-				Message: "The code has expired without being used. Ask for a new one.",
-			})
-		}
-		return contract.ConnectResult(s.codeStep(s.pairing))
-	}
-	return contract.ConnectResult(contract.ConnectStep{
-		State:      contract.StateNotConnected,
-		DeviceName: s.cfg.DeviceName,
-		Message:    s.notice(),
-	})
+	return contract.Failed(wordsStartAgain, true)
 }
 
-// Unlink removes the linked device at WhatsApp and everything the skill
-// kept.
-func (s *Session) Unlink(ctx context.Context) (map[string]any, error) {
+// linkCancel gives up a link that is not made yet.  A cancel for another
+// attempt than the current one, or after the link was made, changes
+// nothing.
+func (s *Session) linkCancel(attempt string) {
+	s.linkMu.Lock()
+	defer s.linkMu.Unlock()
+	s.mu.Lock()
+	current := attempt == "" || s.attempt == "" || attempt == s.attempt
+	had := s.pairing != nil
+	if current {
+		s.pairing, s.pairFail, s.attempt = nil, nil, ""
+	}
+	s.mu.Unlock()
+	if current && had && !s.ln.Linked() {
+		s.ln.Disconnect()
+	}
+}
+
+// expirePairing lets a half-made link end by itself: the server sends no
+// cancel when it restarts.  The login connection of a code that ran out is
+// closed, and the attempt is forgotten once nobody can ask for a new code
+// any more.  Called with the session's lock held.
+func (s *Session) expirePairing(now time.Time) {
+	p := s.pairing
+	if p == nil || !p.Expired(now) {
+		return
+	}
+	if now.Sub(p.ExpiresAt) > pairingKept {
+		s.pairing, s.pairFail = nil, nil
+	}
+	if p.HungUp {
+		return
+	}
+	p.HungUp = true
+	go func() {
+		// A request for a new code is replacing the connection anyway.
+		if !s.linkMu.TryLock() {
+			return
+		}
+		defer s.linkMu.Unlock()
+		s.mu.Lock()
+		still := s.pairing == p || s.pairing == nil
+		s.mu.Unlock()
+		if still && !s.ln.Linked() {
+			s.ln.Disconnect()
+		}
+	}()
+}
+
+// Unlink answers the server's disconnect: the linked device is removed at
+// WhatsApp and everything the skill kept is deleted.  It is the last call
+// that sees the store, which the server wipes afterwards whatever
+// happened here.
+func (s *Session) Unlink(ctx context.Context) map[string]any {
+	ctx, cancel := context.WithTimeout(ctx, disconnectLimit)
+	defer cancel()
+	s.linkMu.Lock()
+	defer s.linkMu.Unlock()
 	wasLinked := s.ln.Linked()
 	remote := false
 	if wasLinked {
 		if reason, _ := s.stopReason(); reason == link.NeverStopped {
-			s.connect(ctx, s.cfg.ConnectWait)
+			s.connect(ctx, min(s.cfg.ConnectWait, disconnectLimit/2))
 		}
 		var err error
 		remote, err = s.ln.Unlink(ctx)
@@ -781,13 +995,9 @@ func (s *Session) Unlink(ctx context.Context) (map[string]any, error) {
 	s.onStopped(link.EvStopped{Reason: link.Unlinked})
 	// Unlinked on request is not a fault: the state is simply "not linked".
 	s.setStop(link.NeverStopped, time.Time{}, "")
+	s.attempt = ""
 	s.mu.Unlock()
-	message := "WhatsApp is unlinked. The keys and the messages your Selu kept are deleted."
-	if wasLinked && !remote {
-		message = "The keys and the messages your Selu kept are deleted. WhatsApp could not be told, so the link may still be listed on the phone: " +
-			"remove \"" + s.cfg.DeviceName + "\" under Linked devices there."
-	}
-	return map[string]any{"unlinked": true, "removed_at_whatsapp": remote, "message": message}, nil
+	return map[string]any{"unlinked": true, "removed_at_whatsapp": remote}
 }
 
 // --------------------------------------------------------------- reading
@@ -830,7 +1040,6 @@ func (s *Session) describe(c store.Chat) map[string]any {
 	if archived {
 		out["archived"] = true
 	}
-	out["recipient"] = contract.RecipientFor(c.ID, s.chatName(c.ID), string(kind))
 	return out
 }
 
@@ -919,7 +1128,7 @@ func (s *Session) FindChat(ctx context.Context, query string, limit int) (map[st
 	return map[string]any{"chats": out}, nil
 }
 
-// DescribeChat returns what is known about one chat, with its Recipient.
+// DescribeChat returns what is known about one chat.
 func (s *Session) DescribeChat(ctx context.Context, chatID string) (map[string]any, error) {
 	if err := s.usable(); err != nil {
 		return nil, err
@@ -1109,11 +1318,11 @@ func (s *Session) Send(ctx context.Context, tool string, a SendArgs) (map[string
 	ref := rules.Ref(chat, sent.ID)
 	name := s.chatName(chat)
 	return map[string]any{
-		"sent":      true,
-		"message":   ref,
-		"sent_to":   name,
-		"text":      text,
-		"recipient": contract.RecipientFor(chat, name, string(link.KindOf(chat))),
+		"sent":                true,
+		"message":             ref,
+		"sent_to":             name,
+		"text":                text,
+		contract.RecipientKey: contract.RecipientOf(chat, name, string(link.KindOf(chat))),
 		"undo": map[string]any{
 			"tool": "delete_sent_message",
 			"args": map[string]any{"message": ref},

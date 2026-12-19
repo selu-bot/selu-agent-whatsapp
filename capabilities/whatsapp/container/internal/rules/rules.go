@@ -319,6 +319,9 @@ type Pairing struct {
 	ExpiresAt time.Time
 	// Closed is set when WhatsApp closed the login connection.
 	Closed bool
+	// HungUp is set once the skill itself closed the login connection of a
+	// code that ran out.
+	HungUp bool
 }
 
 // NewPairing starts an attempt on a login connection opened at openedAt.
@@ -376,30 +379,70 @@ func NormalizePhone(phone string) (string, *contract.Failure) {
 
 // ---------------------------------------------------------------- state
 
-// StopSentence is what the person is told when the link stopped.
-func StopSentence(reason link.StopReason, until time.Time) string {
+// StopWords is what the person is told when the link stopped.  Each
+// sentence fits the 300 characters the server shows.
+func StopWords(reason link.StopReason, until time.Time) *contract.Words {
 	switch reason {
 	case link.LoggedOut:
-		return "WhatsApp is no longer linked: the linked device was removed on the phone. Link WhatsApp again to go on."
+		return contract.W(
+			"WhatsApp is no longer linked: the linked device was removed on the phone. Link WhatsApp again to go on.",
+			"WhatsApp ist nicht mehr verbunden: Das verknüpfte Gerät wurde auf dem Handy entfernt. Verbinde WhatsApp neu, um weiterzumachen.")
 	case link.PhoneGone:
-		return "WhatsApp is no longer linked: the phone was logged out of WhatsApp or the account moved to another phone. Link WhatsApp again to go on."
+		return contract.W(
+			"WhatsApp is no longer linked: the phone was logged out of WhatsApp or the account moved to another phone. Link WhatsApp again to go on.",
+			"WhatsApp ist nicht mehr verbunden: Das Handy wurde bei WhatsApp abgemeldet oder das Konto ist auf ein anderes Handy umgezogen. Verbinde WhatsApp neu, um weiterzumachen.")
 	case link.Banned:
-		return "WhatsApp has banned this account. The skill has stopped and will not try again. Open WhatsApp on the phone to see what it says."
+		return contract.W(
+			"WhatsApp has banned this account. The skill has stopped and will not try again. Open WhatsApp on the phone to see what it says.",
+			"WhatsApp hat dieses Konto gesperrt. Der Skill hat aufgehört und versucht es nicht noch einmal. Öffne WhatsApp auf dem Handy, um zu sehen, was dort steht.")
 	case link.TempBanned:
 		if until.IsZero() {
-			return "WhatsApp has temporarily banned this account. The skill has stopped and will not try again by itself. Link WhatsApp again once the ban is over."
+			return contract.W(
+				"WhatsApp has temporarily banned this account. The skill has stopped and will not try again by itself. Link WhatsApp again once the ban is over.",
+				"WhatsApp hat dieses Konto vorübergehend gesperrt. Der Skill hat aufgehört und versucht es nicht von selbst noch einmal. Verbinde WhatsApp neu, sobald die Sperre vorbei ist.")
 		}
-		return fmt.Sprintf("WhatsApp has temporarily banned this account until %s. The skill has stopped and will not try again by itself. Link WhatsApp again once the ban is over.", contract.Time(until))
+		return contract.W(
+			fmt.Sprintf("WhatsApp has temporarily banned this account until %s. The skill has stopped and will not try again by itself. Link WhatsApp again once the ban is over.", contract.Time(until)),
+			fmt.Sprintf("WhatsApp hat dieses Konto bis %s vorübergehend gesperrt. Der Skill hat aufgehört und versucht es nicht von selbst noch einmal. Verbinde WhatsApp neu, sobald die Sperre vorbei ist.", contract.Time(until)))
 	case link.Replaced:
-		return "Another program is using this WhatsApp link, so the skill has stopped. Link WhatsApp again to go on."
+		return contract.W(
+			"Another program is using this WhatsApp link, so the skill has stopped. Link WhatsApp again to go on.",
+			"Ein anderes Programm benutzt diese WhatsApp-Verbindung, deshalb hat der Skill aufgehört. Verbinde WhatsApp neu, um weiterzumachen.")
 	case link.Outdated:
-		return "WhatsApp no longer accepts this version of the skill. It needs an update before it can connect again."
+		return contract.W(
+			"WhatsApp no longer accepts this version of the skill. It needs an update before it can connect again.",
+			"WhatsApp nimmt diese Version des Skills nicht mehr an. Er braucht ein Update, bevor er sich wieder verbinden kann.")
 	case link.Refused:
-		return "WhatsApp refused the connection. The skill has stopped and will not try again by itself. Link WhatsApp again to go on."
-	case link.Unlinked:
-		return "WhatsApp is not linked. Link WhatsApp to go on."
+		return contract.W(
+			"WhatsApp refused the connection. The skill has stopped and will not try again by itself. Link WhatsApp again to go on.",
+			"WhatsApp hat die Verbindung abgelehnt. Der Skill hat aufgehört und versucht es nicht von selbst noch einmal. Verbinde WhatsApp neu, um weiterzumachen.")
 	}
-	return "WhatsApp is not linked. Link WhatsApp to go on."
+	return contract.W(
+		"WhatsApp is not linked. Link WhatsApp to go on.",
+		"WhatsApp ist nicht verbunden. Verbinde WhatsApp, um weiterzumachen.")
+}
+
+// Gone is the result of a call that finds the link stopped: the reason in
+// the server's words and the sentence for the person.  A temporary ban
+// that is still running is a pause with its end; once it is over the
+// person is asked to link again, because a stopped link is only ever taken
+// up again when the person says so.
+func Gone(reason link.StopReason, until, now time.Time) *contract.Gone {
+	g := &contract.Gone{Reason: contract.GoneOther, Text: StopWords(reason, until)}
+	switch reason {
+	case link.LoggedOut:
+		g.Reason = contract.GoneRemoved
+	case link.PhoneGone:
+		g.Reason = contract.GoneLoggedOut
+	case link.Banned:
+		g.Reason = contract.GoneBanned
+	case link.TempBanned:
+		g.Reason = contract.GoneTempBanned
+		if !until.IsZero() && now.Before(until) {
+			g.Until = until
+		}
+	}
+	return g
 }
 
 // WipesContent reports whether a stop also removes the stored messages:

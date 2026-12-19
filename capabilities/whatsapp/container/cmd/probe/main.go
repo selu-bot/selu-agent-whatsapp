@@ -3,8 +3,8 @@
 // any other tool:
 //
 //	docker exec <container> /probe -tool about
-//	docker exec <container> /probe -tool link_status -config '{"SELU_STORE_KEY":"…"}'
-//	docker exec <container> /probe -tool watch_messages -stream -config '…'
+//	docker exec <container> /probe -tool list_chats -context '{"store":{"key":"<base64, 32 bytes>"}}'
+//	docker exec <container> /probe -tool watch_messages -stream -context '…'
 package main
 
 import (
@@ -25,7 +25,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:50051", "address of the capability")
 	tool := flag.String("tool", "", "tool to call; without one, only the health check")
 	args := flag.String("args", "{}", "arguments as JSON")
-	config := flag.String("config", "{}", "config_json as JSON")
+	callContext := flag.String("context", "", "context_json as JSON: what the server tells about the call, with the key of the store")
 	stream := flag.Bool("stream", false, "call through StreamInvoke and print every chunk")
 	wait := flag.Duration("wait", 20*time.Second, "how long to wait for an answer (a stream: how long to listen)")
 	flag.Parse()
@@ -47,7 +47,7 @@ func main() {
 		fmt.Printf("ready=%v %s\n", health.Ready, health.Message)
 		return
 	}
-	req := &pb.InvokeRequest{ToolName: *tool, ArgsJson: []byte(*args), ConfigJson: []byte(*config),
+	req := &pb.InvokeRequest{ToolName: *tool, ArgsJson: []byte(*args), ContextJson: []byte(*callContext),
 		SessionId: "probe", ThreadId: "probe", CapabilityId: "whatsapp"}
 	if !*stream {
 		resp, err := client.Invoke(ctx, req)

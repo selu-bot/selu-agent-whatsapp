@@ -95,7 +95,7 @@ func TestManifestToolsAreTheServersTools(t *testing.T) {
 	// What the never-list names has no tool at all.
 	for name := range declared {
 		for _, never := range []string{"forward", "status", "join", "mark", "typing", "presence", "react", "create_group", "start_chat", "broadcast"} {
-			if strings.Contains(name, never) && name != "link_status" {
+			if strings.Contains(name, never) {
 				t.Errorf("there is a tool named %s", name)
 			}
 		}
@@ -106,9 +106,6 @@ func TestRiskClasses(t *testing.T) {
 	declared := tools(t)
 	want := map[string][2]string{
 		"about":               {"read", "allow"},
-		"link_start":          {"write", "ask"},
-		"link_status":         {"read", "allow"},
-		"unlink":              {"destructive", "ask"},
 		"watch_messages":      {"read", "allow"},
 		"get_message":         {"read", "allow"},
 		"read_chat":           {"read", "allow"},
@@ -151,6 +148,134 @@ func TestRiskClasses(t *testing.T) {
 	}
 	if !strings.Contains(declared[rules.ToolSendGroup].description, "always asks") {
 		t.Error("the group tool does not say that it always asks")
+	}
+}
+
+// globMatches is the server's matching of a "never" pattern: "*" stands
+// for any run of characters, everything else is literal, and the whole key
+// must match.
+func globMatches(pattern, key string) bool {
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return pattern == key
+	}
+	if !strings.HasPrefix(key, parts[0]) {
+		return false
+	}
+	rest := key[len(parts[0]):]
+	for _, part := range parts[1 : len(parts)-1] {
+		i := strings.Index(rest, part)
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+len(part):]
+	}
+	return strings.HasSuffix(rest, parts[len(parts)-1])
+}
+
+// The send tools declare what the server reads for the question: the text
+// the person may change, what it answers, and whom it reaches.
+func TestDraftAndRecipientOfTheSendTools(t *testing.T) {
+	declared := tools(t)
+	for _, raw := range load(t, "capabilities", "whatsapp", "manifest.yaml")["tools"].([]any) {
+		m := raw.(map[string]any)
+		name := m["name"].(string)
+		sends := name == rules.ToolSendDirect || name == rules.ToolSendGroup
+		if !sends {
+			if m["draft"] != nil || m["recipient"] != nil {
+				t.Errorf("%s declares a draft or a recipient", name)
+			}
+			continue
+		}
+		props := declared[name].properties
+		if dig(m, "draft", "field") != contract.DraftArgument || dig(m, "draft", "answers") != contract.AnswersArgument {
+			t.Errorf("%s: draft %v", name, m["draft"])
+		}
+		if dig(m, "draft", "max_chars") != config.Default().MaxTextLen {
+			t.Errorf("%s: the draft may be %v characters, the tool takes %d", name, dig(m, "draft", "max_chars"), config.Default().MaxTextLen)
+		}
+		if dig(m, "recipient", "key") != contract.RecipientArgument || dig(m, "recipient", "name") != contract.RecipientNameArgument {
+			t.Errorf("%s: recipient %v", name, m["recipient"])
+		}
+		// Every argument the server reads is a string argument of the tool.
+		for _, arg := range []string{contract.DraftArgument, contract.AnswersArgument, contract.RecipientArgument, contract.RecipientNameArgument} {
+			if dig(props[arg], "type") != "string" {
+				t.Errorf("%s: argument %s is not a string argument", name, arg)
+			}
+		}
+		// Without a name "just do it" is never offered, and the question
+		// shows no "To".
+		if !strings.Contains(dig(props[contract.RecipientNameArgument], "description").(string), "Always pass") {
+			t.Errorf("%s: %s does not say that it is always passed", name, contract.RecipientNameArgument)
+		}
+		var never []string
+		for _, p := range asList(dig(m, "recipient", "never")) {
+			never = append(never, p.(string))
+		}
+		ruledOut := func(key string) bool {
+			for _, p := range never {
+				if globMatches(p, key) {
+					return true
+				}
+			}
+			return false
+		}
+		others := []string{"120363000000000001@g.us", "status@broadcast", "1234567890@broadcast", "120363111111111111@newsletter", "13135550002@bot"}
+		directs := []string{"491701111111@s.whatsapp.net", "123456789012345@lid"}
+		switch name {
+		case rules.ToolSendDirect:
+			if strings.Join(never, " ") != strings.Join(contract.NeverPatterns, " ") {
+				t.Errorf("%s: never %v, the skill rules out %v", name, never, contract.NeverPatterns)
+			}
+			for _, key := range others {
+				if !ruledOut(key) || !contract.RecipientOf(key, "x", "direct").Never {
+					t.Errorf("%s: \"just do it\" could be earned for %s", name, key)
+				}
+			}
+			for _, key := range directs {
+				if ruledOut(key) {
+					t.Errorf("%s: a direct chat can never earn \"just do it\": %s", name, key)
+				}
+			}
+		case rules.ToolSendGroup:
+			// Jan's decision: writing into a group always asks.
+			for _, key := range append(others, directs...) {
+				if !ruledOut(key) {
+					t.Errorf("%s: \"just do it\" could be earned for %s", name, key)
+				}
+			}
+		}
+	}
+}
+
+// What the server needs to give the skill its store, its one container and
+// its connect step.
+func TestStoreSharingAndConnect(t *testing.T) {
+	m := load(t, "capabilities", "whatsapp", "manifest.yaml")
+	if dig(m, "store", "enabled") != true {
+		t.Error("the private store is not declared")
+	}
+	if dig(m, "sharing", "mode") != "person" {
+		t.Errorf("sharing mode %v: chat and listeners must reach one container per person", dig(m, "sharing", "mode"))
+	}
+	if n, _ := dig(m, "sharing", "max_concurrent").(int); n < 2 {
+		t.Errorf("max_concurrent %v: a chat call would wait behind every other call", dig(m, "sharing", "max_concurrent"))
+	}
+	if dig(m, "connect", "tool") != contract.ConnectTool {
+		t.Errorf("connect tool %v, the container answers %s", dig(m, "connect", "tool"), contract.ConnectTool)
+	}
+	// Only the server calls it: the model is never offered it.
+	if _, listed := tools(t)[contract.ConnectTool]; listed {
+		t.Error("the connect tool is listed under tools")
+	}
+	if creds := asList(m["credentials"]); len(creds) != 0 {
+		t.Errorf("credentials %v: nothing is typed into a form", creds)
+	}
+	// The image has the directory the volume is mounted over, owned by the
+	// user the container runs as; otherwise the volume is root's.
+	docker := read(t, "capabilities", "whatsapp", "container", "Dockerfile")
+	if !strings.Contains(docker, "mkdir /store && chown 1000:1000 /store") || !strings.Contains(docker, "USER 1000:1000") {
+		t.Error("the image does not hold /store owned by 1000:1000")
 	}
 }
 
@@ -264,20 +389,12 @@ func TestNetworkAndResources(t *testing.T) {
 	if mem < 128 || mem > 256 {
 		t.Errorf("memory %d MB for a session of about 60 MB", mem)
 	}
-	// Today's server must be able to load the file: the future contract is
-	// written down as comments, not as keys it does not know.
+	// The server must be able to load the file: only keys it reads.
 	known := map[string]bool{"id": true, "class": true, "image": true, "tools": true, "network": true, "filesystem": true,
-		"credentials": true, "resources": true, "proactivity": true}
+		"credentials": true, "resources": true, "proactivity": true, "sharing": true, "store": true, "connect": true}
 	for key := range m {
 		if !known[key] {
-			t.Errorf("manifest key %q is not part of today's contract", key)
-		}
-	}
-	raw := read(t, "capabilities", "whatsapp", "manifest.yaml")
-	adapter := read(t, "capabilities", "whatsapp", "container", "internal", "contract", "contract.go")
-	for _, a := range []string{"A1", "A2", "A3", "A4", "A5", "A6", "A7"} {
-		if !strings.Contains(raw, "# "+a+" ") || !strings.Contains(adapter, "# "+a+" ") {
-			t.Errorf("assumption %s is not written down in both the manifest and the adapter", a)
+			t.Errorf("manifest key %q is not part of the contract", key)
 		}
 	}
 }
@@ -320,11 +437,16 @@ func TestTranslations(t *testing.T) {
 			t.Errorf("%s: the notice does not name the device as %q", locale, config.Default().DeviceName)
 		}
 	}
-	// The English notice in the bundle is the one the container shows.
-	shown := session.NoticeFor(config.Default().DeviceName)
-	for _, p := range asList(dig(load(t, "i18n", "en.yaml"), "notice", "points")) {
-		if !strings.Contains(shown, p.(string)) {
-			t.Errorf("the container's notice does not hold: %s", p)
+	// The notice in the bundles is the one the container shows, in both
+	// languages.
+	for locale, shown := range map[string]string{
+		"en": session.NoticeFor(config.Default().DeviceName),
+		"de": session.NoticeForDE(config.Default().DeviceName),
+	} {
+		for _, p := range asList(dig(load(t, "i18n", locale+".yaml"), "notice", "points")) {
+			if !strings.Contains(shown, p.(string)) {
+				t.Errorf("%s: the container's notice does not hold: %s", locale, p)
+			}
 		}
 	}
 }
@@ -375,6 +497,9 @@ func TestInstructionsInBothLanguages(t *testing.T) {
 		"no signature":                           {"no signature", "Keine Signatur"},
 		"never starting a chat":                  {"start a chat with someone who has not written", "einen Chat mit jemandem beginnen, der nicht geschrieben hat"},
 		"the notice before linking":              {"not an official WhatsApp feature", "keine offizielle WhatsApp-Funktion"},
+		"linking is not done in the chat":        {"Never ask for their phone number in the chat", "Frag im Chat nie nach seiner Telefonnummer"},
+		"the name for the question":              {"always pass the chat's name as `chat_name`", "immer den Namen des Chats als `chat_name`"},
+		"the person's wording is what was sent":  {"`changed_by_the_user`", "`changed_by_the_user`"},
 	}
 	for what, phrases := range never {
 		if !strings.Contains(en, phrases[0]) {

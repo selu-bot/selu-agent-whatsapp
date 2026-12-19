@@ -1,106 +1,64 @@
-// Package contract is the one place where this skill meets the parts of the
-// Selu server's skill contract that did not exist when it was built.
+// Package contract is the one place where this skill meets the Selu
+// server's skill contract for a capability that keeps a link of its own:
+// the private store, the connect step, the "link is gone" result, and the
+// recipient of a send.  The rest of the code calls this package and knows
+// nothing of how the server hands things over.
 //
-// The skill needs seven additions to the contract (investigation report,
-// section 4, "Additions needed").  They were being built in the server while
-// this skill was written, and their shape was not settled.  Everything the
-// skill assumes about them is written down and implemented here and nowhere
-// else: the rest of the code calls this package and knows nothing of how the
-// server hands things over.  To wire the skill to the real contract, go
-// through A1 to A7 below, compare each with what the server does, and change
-// this file (and the block marked FUTURE CONTRACT in manifest.yaml).
+// What the manifest declares for each of them is in manifest.yaml (store,
+// sharing, connect, and draft / recipient on the send tools).
 //
-// What today's contract already covers is used as it is and is not part of
-// this package: tools with risk classes, the listener stream, items, the
-// listener cursor, undo returned by a tool, "code: sentence" errors.
+// # The private store
 //
-// # A1 — private encrypted store per person
+// The server mounts one volume per person at /store and hands the key for
+// it over with every call, in context_json, never in the environment and
+// never in config_json:
 //
-// Assumed: the container gets a directory that belongs to one person and
-// this capability, survives the container, and is writable by uid 1000.  Its
-// path is in the environment variable SELU_STORE_DIR; without the variable
-// it is /store.  The key for it arrives with every call in config_json under
-// the name SELU_STORE_KEY, as text of at least 16 characters, the same for
-// every call of that person and never the same for two people.  (For a
-// local test the key may instead be in the environment variable of the same
-// name.)  The skill does not use the text as a key directly: it derives its
-// database key from it, so the text's format does not matter.
-// Implemented by: StoreAccess.
+//	{ "store": { "path": "/store", "key": "<base64, 32 bytes>" } }
 //
-// # A2 — one container per person, shared by chat and listener
+// So the store can't be opened when the container starts, only with the
+// first call that carries a key (StoreAccess).  The skill does not use the
+// key as it comes: it derives its database key from it.  Calls the server
+// makes for nobody carry no key and open nothing.
 //
-// Assumed: every call for one person — chat tools, the unattended run's
-// tools, and all listener streams — reaches the same running container, and
-// no call for another person ever does.  The skill holds one WhatsApp
-// connection per process and relies on this.  It checks what it can: a call
-// whose store key differs from the one the process opened its store with is
-// refused (SameOwner), never served from the other person's store.
-// Assumed manifest form: see FUTURE CONTRACT in manifest.yaml.
+// # One container per person
 //
-// # A3 — a connect step that can show a pairing code
+// Every call for one person reaches the same container, and no call for
+// another person does.  The skill holds one WhatsApp connection per process
+// and relies on this.  It checks what it can: a call whose key differs from
+// the one the process opened its store with is refused (SameOwner).
 //
-// Assumed: the server drives the step by calling tools of the capability
-// and showing what they return.  It calls ConnectStartTool with the form's
-// fields as arguments (here: "phone" and "accept_notice"), shows the
-// "connect" object of the result, then calls ConnectStatusTool every
-// "poll_after_s" seconds until "state" is "connected" or "failed".  The
-// "connect" object is ConnectStep.  ConnectEndTool disconnects.  The same
-// tools work from chat today, which is how the skill can be linked before
-// the connect step exists.
-// Implemented by: ConnectStep, ConnectResult.
+// # The connect step
 //
-// # A4 — a typed "needs connecting again" result
+// The server calls one tool, ConnectTool, which the model never sees, with
+// a ConnectCall, and shows the Step it answers.  A failed call ends the
+// attempt with a fixed sentence, so everything a person can act on is a
+// Step, never an error.
 //
-// Assumed: a tool call or a listener stream says "this person has to
-// connect the skill again" by failing with an error whose code is
-// NeedsConnectingCode, in the "code: sentence" form skills use today
-// (InvokeResponse.error, or InvokeChunk.error on a stream).  The server
-// then stops calling and shows the sentence instead of counting failures.
-// Until the server knows the code it sees an ordinary failed call, which is
-// harmless: the skill does not contact WhatsApp again in that state.
-// Implemented by: NeedsConnecting.
+// # The link is gone
 //
-// # A5 — an editable draft in an approval
+// A call that finds the link gone answers successfully with the reserved
+// top-level key "needs_connecting" (Gone.Result).  The server then stops
+// calling for that person and shows one card that leads to linking again.
+// Inside the skill it travels as an error value (*Gone).
 //
-// Assumed: the server lets the person edit one text argument of a tool call
-// before allowing it and then calls the tool with the edited value.  Which
-// argument is declared in the manifest; for both send tools it is
-// DraftArgument.  Nothing the skill checks depends on the text, so an edit
-// can't move a message to another chat.
+// # The recipient of a send
 //
-// # A6 — "just do it" per recipient
+// The send tools declare which argument names the chat ("chat_id") and
+// which its name ("chat_name"); the server keeps "just do it" per chat.  A
+// send result carries the reserved top-level key "recipient" with the
+// chat's real name and, for anything that is not a direct chat, never:
+// true (RecipientOf).
 //
-// Assumed: the server keeps an allowance per tool and recipient, reads the
-// recipient from one argument of the call (RecipientArgument, declared in
-// the manifest), and lets a skill mark recipients for which the allowance
-// can never be offered or earned.  Two markings are assumed, and the skill
-// gives both so that either is enough:
-//   - per tool, in the manifest: the group tool is declared as never
-//     allowed without asking (and has risk class "destructive", which
-//     always asks under today's contract already);
-//   - per recipient, at run time: RecipientResolveTool returns a Recipient
-//     with NeverAuto set for everything that is not a direct chat, and
-//     every send result carries the same object.
-//
-// A recipient is named by the chat id the read tools return: the phone
-// number form ("491701234567@s.whatsapp.net") for a direct chat whenever
-// WhatsApp tells the number, else its opaque form ("…@lid").  If a chat
-// moves from the opaque to the number form the allowance is lost, never
-// carried to someone else.
-// Implemented by: Recipient, RecipientFor.
-//
-// # A7 — a larger listener cap
-//
-// Nothing in the skill depends on it.  The skill holds three listener
-// streams (one per kind) in one container; under today's rule listeners
-// that share a container count once.
+// The top-level result keys "needs_connecting", "recipient" and
+// "changed_by_the_user" are the server's; no result uses them otherwise.
 package contract
 
 import (
 	"crypto/hkdf"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -108,20 +66,18 @@ import (
 	"time"
 )
 
-// ---------------------------------------------------------------- A1, A2
+// ------------------------------------------------------------------ store
 
 const (
-	// StoreDirEnv names the environment variable with the store's directory.
-	StoreDirEnv = "SELU_STORE_DIR"
-	// DefaultStoreDir is where the store is when the variable is not set.
-	DefaultStoreDir = "/store"
-	// StoreKeyName is the name of the key in config_json (and, for local
-	// tests, in the environment).
-	StoreKeyName = "SELU_STORE_KEY"
+	// StorePathEnv names the environment variable with the store's
+	// directory (the path only, never the key).
+	StorePathEnv = "SELU_STORE_PATH"
+	// DefaultStorePath is where the store is mounted.
+	DefaultStorePath = "/store"
 
-	minKeyTextLen = 16
-	keyInfo       = "selu-agent-whatsapp store key v1"
-	ownerInfo     = "selu-agent-whatsapp store owner v1"
+	keyLen    = 32
+	keyInfo   = "selu-agent-whatsapp store key v1"
+	ownerInfo = "selu-agent-whatsapp store owner v1"
 )
 
 // Store is where a person's store is and what opens it.
@@ -137,28 +93,37 @@ type Store struct {
 var ErrNoStoreKey = errors.New("no store key")
 
 // StoreAccess reads where the store is and its key from a call's
-// config_json.
-func StoreAccess(config map[string]any) (Store, error) {
-	dir := os.Getenv(StoreDirEnv)
-	if dir == "" {
-		dir = DefaultStoreDir
+// context_json.  Keys it does not know are ignored.
+func StoreAccess(contextJSON []byte) (Store, error) {
+	var ctx struct {
+		Store struct {
+			Path string `json:"path"`
+			Key  string `json:"key"`
+		} `json:"store"`
 	}
-	text, _ := config[StoreKeyName].(string)
-	if text == "" {
-		text = os.Getenv(StoreKeyName)
-	}
-	if len(text) < minKeyTextLen {
+	if len(contextJSON) == 0 || json.Unmarshal(contextJSON, &ctx) != nil {
 		return Store{}, ErrNoStoreKey
 	}
-	key, err := hkdf.Key(sha256.New, []byte(text), nil, keyInfo, 32)
+	raw, err := base64.StdEncoding.DecodeString(ctx.Store.Key)
+	if err != nil || len(raw) != keyLen {
+		return Store{}, ErrNoStoreKey
+	}
+	dir := ctx.Store.Path
+	if dir == "" {
+		dir = os.Getenv(StorePathEnv)
+	}
+	if dir == "" {
+		dir = DefaultStorePath
+	}
+	key, err := hkdf.Key(sha256.New, raw, nil, keyInfo, 32)
 	if err != nil {
 		return Store{}, err
 	}
-	owner, err := hkdf.Key(sha256.New, []byte(text), nil, ownerInfo, 8)
+	owner, err := hkdf.Key(sha256.New, raw, nil, ownerInfo, 8)
 	if err != nil {
 		return Store{}, err
 	}
-	s := Store{Dir: dir, Owner: hex.EncodeToString(owner)}
+	s := Store{Dir: dir, Owner: fmt.Sprintf("%x", owner)}
 	copy(s.Key[:], key)
 	return s, nil
 }
@@ -168,46 +133,17 @@ func SameOwner(a, b Store) bool {
 	return subtle.ConstantTimeCompare(a.Key[:], b.Key[:]) == 1
 }
 
-// -------------------------------------------------------------------- A3
+// ------------------------------------------------------------------ words
 
-// The tools the connect step calls.
-const (
-	ConnectStartTool  = "link_start"
-	ConnectStatusTool = "link_status"
-	ConnectEndTool    = "unlink"
-)
-
-// States of a ConnectStep.
-const (
-	StateNotConnected = "not_connected" // nothing started
-	StateShowCode     = "show_code"     // show Code, the person types it on the phone
-	StateConnected    = "connected"
-	StateFailed       = "failed" // Reason says why; starting again is possible
-)
-
-// ConnectStep is what the connect step shows.
-type ConnectStep struct {
-	State string `json:"state"`
-	// Code is the pairing code to show, "ABCD-EFGH".
-	Code string `json:"code,omitempty"`
-	// ExpiresAt is when the code stops working.
-	ExpiresAt string `json:"expires_at,omitempty"`
-	// Reason is a stable word for why a step failed or what is missing.
-	Reason string `json:"reason,omitempty"`
-	// Message is a sentence for the person, in English.
-	Message string `json:"message,omitempty"`
-	// Account is the linked number, once connected.
-	Account string `json:"account,omitempty"`
-	// DeviceName is the name shown under "Linked devices" on the phone.
-	DeviceName string `json:"device_name,omitempty"`
-	// PollAfterS asks to be asked again after this many seconds.
-	PollAfterS int `json:"poll_after_s,omitempty"`
+// Words is one text for a person in the languages the skill speaks.  The
+// server picks the person's language; English is the fallback.
+type Words struct {
+	EN string `json:"en"`
+	DE string `json:"de,omitempty"`
 }
 
-// ConnectResult wraps a step the way a connect tool returns it.
-func ConnectResult(step ConnectStep) map[string]any {
-	return map[string]any{"connect": step}
-}
+// W builds Words.
+func W(en, de string) *Words { return &Words{EN: en, DE: de} }
 
 // Time formats a time the way every result of this skill does.
 func Time(t time.Time) string {
@@ -217,10 +153,136 @@ func Time(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
-// -------------------------------------------------------------------- A4
+// ---------------------------------------------------------------- connect
 
-// NeedsConnectingCode is the code of the typed result.
-const NeedsConnectingCode = "needs_connecting"
+// ConnectTool is the tool the server calls for the connect step.  It is
+// declared under "connect" in the manifest and is not one of the tools.
+const ConnectTool = "link_account"
+
+// Actions of a ConnectCall.
+const (
+	ActionStart      = "start"
+	ActionSubmit     = "submit"
+	ActionPoll       = "poll"
+	ActionRefresh    = "refresh"
+	ActionCancel     = "cancel"
+	ActionDisconnect = "disconnect"
+)
+
+// ConnectCall is what the server sends to the connect tool.
+type ConnectCall struct {
+	Action string
+	// Attempt names one attempt to connect ("session" on the wire); empty
+	// for disconnect.
+	Attempt string
+	// Values are the fields the person filled in; submit only.
+	Values map[string]string
+}
+
+// ReadConnectCall reads the arguments of the connect tool.
+func ReadConnectCall(args map[string]any) ConnectCall {
+	c := ConnectCall{Values: map[string]string{}}
+	c.Action, _ = args["action"].(string)
+	c.Attempt, _ = args["session"].(string)
+	if values, ok := args["values"].(map[string]any); ok {
+		for name, v := range values {
+			if text, ok := v.(string); ok {
+				c.Values[name] = text
+			}
+		}
+	}
+	return c
+}
+
+// States of a Step.
+const (
+	StateInput  = "input"  // the person fills in Fields
+	StateShow   = "show"   // Code is shown; the server polls
+	StateDone   = "done"   // connected as Account
+	StateFailed = "failed" // Reason says why
+)
+
+// Field is one thing the person types in an input step.
+type Field struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Label    *Words `json:"label"`
+	Hint     *Words `json:"hint,omitempty"`
+	Required bool   `json:"required"`
+}
+
+// Step is what the connect tool answers.
+type Step struct {
+	State  string  `json:"state"`
+	Title  *Words  `json:"title,omitempty"`
+	Text   *Words  `json:"text,omitempty"`
+	Fields []Field `json:"fields,omitempty"`
+	// Code is the pairing code to show, "ABCD-EFGH".
+	Code string `json:"code,omitempty"`
+	// ExpiresAt is when the code stops working.
+	ExpiresAt  string `json:"expires_at,omitempty"`
+	CanRefresh bool   `json:"can_refresh,omitempty"`
+	// PollAfterS asks to be polled again after this many seconds.
+	PollAfterS int `json:"poll_after_s,omitempty"`
+	// Account is the linked number, once connected.
+	Account string `json:"account,omitempty"`
+	// Reason says, for a person, why a step failed.
+	Reason *Words `json:"reason,omitempty"`
+	// Retry is false where trying again can't help.
+	Retry *bool `json:"retry,omitempty"`
+}
+
+// Failed is a step that ends the attempt.  code is for the log and the
+// tests; the person reads why.
+func Failed(why *Words, retry bool) Step {
+	return Step{State: StateFailed, Reason: why, Retry: &retry}
+}
+
+// ------------------------------------------------------------------- gone
+
+// NeedsConnectingKey is the reserved top-level key of a result or a
+// listener chunk that says the link is gone.
+const NeedsConnectingKey = "needs_connecting"
+
+// Reasons the server knows.
+const (
+	GoneLoggedOut  = "logged_out"
+	GoneRemoved    = "removed"
+	GoneBanned     = "banned"
+	GoneTempBanned = "temporarily_banned"
+	GoneOther      = "other"
+)
+
+// Gone says the person has to link the skill again.  It is an error inside
+// the skill and a successful result on the wire.
+type Gone struct {
+	Reason string
+	// Text is the skill's sentence for the person, at most 300 characters.
+	Text *Words
+	// Until is set when the link comes back by itself at that time: the
+	// server then pauses instead of asking the person to link again.
+	Until time.Time
+}
+
+func (g *Gone) Error() string { return NeedsConnectingKey + ": " + g.Text.EN }
+
+// Result is the answer of a call that found the link gone.
+func (g *Gone) Result() map[string]any {
+	said := map[string]any{"reason": g.Reason, "text": g.Text}
+	if !g.Until.IsZero() {
+		said["until"] = Time(g.Until)
+	}
+	return map[string]any{NeedsConnectingKey: said}
+}
+
+// AsGone returns the Gone an error carries, if it does.
+func AsGone(err error) (*Gone, bool) {
+	var g *Gone
+	ok := errors.As(err, &g)
+	return g, ok
+}
+
+// --------------------------------------------------------------- failures
 
 // Failure is a failed call the person or the model can act on: a stable
 // code and one sentence.  It travels as "code: sentence" in
@@ -237,18 +299,6 @@ func Fail(code, format string, args ...any) *Failure {
 	return &Failure{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
-// NeedsConnecting is the result that tells the server the person has to
-// connect the skill again.
-func NeedsConnecting(sentence string) *Failure {
-	return &Failure{Code: NeedsConnectingCode, Message: sentence}
-}
-
-// IsNeedsConnecting reports whether an error is that result.
-func IsNeedsConnecting(err error) bool {
-	var f *Failure
-	return errors.As(err, &f) && f.Code == NeedsConnectingCode
-}
-
 // ErrorText is what goes into InvokeResponse.error for any error.  What is
 // not a Failure is not shown: its text may hold what a server said.
 func ErrorText(tool string, err error) string {
@@ -259,38 +309,40 @@ func ErrorText(tool string, err error) string {
 	return tool + "_failed: The requested operation could not be completed."
 }
 
-// ---------------------------------------------------------------- A5, A6
+// -------------------------------------------------------------- recipient
 
 const (
 	// DraftArgument is the argument of a send tool the person may edit.
 	DraftArgument = "text"
+	// AnswersArgument holds the message a draft answers; it is shown above
+	// the draft and the tool ignores it.
+	AnswersArgument = "answers"
 	// RecipientArgument is the argument of a send tool that names who gets
 	// the message.
 	RecipientArgument = "chat_id"
-	// RecipientResolveTool returns the Recipient for a chat id.
-	RecipientResolveTool = "describe_chat"
+	// RecipientNameArgument holds the name the person knows the chat by;
+	// the server shows it with the question and the tool ignores it.
+	RecipientNameArgument = "chat_name"
+	// RecipientKey is the reserved top-level key of a send result.
+	RecipientKey = "recipient"
 )
 
-// Recipient names who a send tool writes to, for the approval and for the
-// per-recipient allowance.
+// NeverPatterns are the chat ids "just do it" is never offered for, as the
+// direct send tool declares them: everything that is not a direct chat.
+var NeverPatterns = []string{"*@g.us", "*@broadcast", "*@newsletter", "*@bot"}
+
+// Recipient is what a send result says about who was reached.
 type Recipient struct {
-	// ID is the value of RecipientArgument.
-	ID string `json:"id"`
-	// Name is what the person calls them.
+	// Name is what the person calls them; it replaces what the model
+	// passed with the call.
 	Name string `json:"name"`
-	// Kind is "direct" or "group".
-	Kind string `json:"kind"`
-	// NeverAuto is true where "just do it" must never be offered or earned.
-	NeverAuto bool `json:"never_auto"`
+	// Never is true where "just do it" must never be offered or used.
+	Never bool `json:"never"`
 }
 
-// RecipientFor builds the Recipient of a chat.  Only a direct chat can ever
+// RecipientOf builds the Recipient of a chat.  Only a direct chat can ever
 // earn "just do it".
-func RecipientFor(chatID, name, kind string) Recipient {
-	return Recipient{
-		ID:        chatID,
-		Name:      name,
-		Kind:      kind,
-		NeverAuto: kind != "direct" || !strings.HasSuffix(chatID, "@s.whatsapp.net") && !strings.HasSuffix(chatID, "@lid"),
-	}
+func RecipientOf(chatID, name, kind string) Recipient {
+	direct := kind == "direct" && (strings.HasSuffix(chatID, "@s.whatsapp.net") || strings.HasSuffix(chatID, "@lid"))
+	return Recipient{Name: name, Never: !direct}
 }

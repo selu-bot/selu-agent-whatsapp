@@ -1,40 +1,64 @@
 package contract
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
+func storeContext(key []byte, path string) []byte {
+	store := map[string]any{"key": base64.StdEncoding.EncodeToString(key)}
+	if path != "" {
+		store["path"] = path
+	}
+	raw, _ := json.Marshal(map[string]any{"store": store, "something_later": map[string]any{"x": 1}})
+	return raw
+}
+
 func TestStoreAccess(t *testing.T) {
-	t.Setenv(StoreDirEnv, "")
-	t.Setenv(StoreKeyName, "")
-	a, err := StoreAccess(map[string]any{StoreKeyName: "0123456789abcdef-person-a"})
-	if err != nil || a.Dir != DefaultStoreDir {
+	t.Setenv(StorePathEnv, "")
+	keyA, keyB := bytes.Repeat([]byte{0xA1}, 32), bytes.Repeat([]byte{0xB2}, 32)
+	a, err := StoreAccess(storeContext(keyA, ""))
+	if err != nil || a.Dir != DefaultStorePath {
 		t.Fatalf("%+v %v", a, err)
 	}
-	again, _ := StoreAccess(map[string]any{StoreKeyName: "0123456789abcdef-person-a"})
-	b, _ := StoreAccess(map[string]any{StoreKeyName: "0123456789abcdef-person-b"})
+	again, _ := StoreAccess(storeContext(keyA, "/store"))
+	b, _ := StoreAccess(storeContext(keyB, ""))
 	if a.Key != again.Key || !SameOwner(a, again) {
-		t.Error("the same text gives different keys")
+		t.Error("the same key gives different keys")
 	}
 	if a.Key == b.Key || SameOwner(a, b) || a.Owner == b.Owner {
 		t.Error("two people share a key")
 	}
-	if strings.Contains(fmt.Sprintf("%x", a.Key), "30313233") || a.Key == [32]byte{} {
-		t.Error("the handed-in text is used as the key itself")
+	if bytes.Equal(a.Key[:], keyA) || a.Key == [32]byte{} {
+		t.Error("the handed-in key is used as the database key itself")
 	}
-	for _, bad := range []map[string]any{{}, {StoreKeyName: ""}, {StoreKeyName: "short"}, {StoreKeyName: 12345}} {
-		if _, err := StoreAccess(bad); !errors.Is(err, ErrNoStoreKey) {
-			t.Errorf("%v: %v", bad, err)
+	// The path the server names is used; the environment only says where
+	// when the call does not.
+	t.Setenv(StorePathEnv, "/somewhere")
+	if c, _ := StoreAccess(storeContext(keyA, "")); c.Dir != "/somewhere" {
+		t.Errorf("path from the environment: %+v", c)
+	}
+	if c, _ := StoreAccess(storeContext(keyA, "/elsewhere")); c.Dir != "/elsewhere" {
+		t.Errorf("path from the call: %+v", c)
+	}
+	// No key, no store: a call the server makes for nobody carries none,
+	// and the key is never taken from the environment or from config_json.
+	t.Setenv("SELU_STORE_KEY", base64.StdEncoding.EncodeToString(keyA))
+	for _, bad := range []string{
+		``, `{}`, `null`, `[1`, `{"store":{}}`, `{"store":{"key":""}}`,
+		`{"store":{"key":"short"}}`, `{"store":{"key":12345}}`,
+		`{"store":{"key":"` + base64.StdEncoding.EncodeToString(keyA[:16]) + `"}}`,
+		`{"SELU_STORE_KEY":"` + base64.StdEncoding.EncodeToString(keyA) + `"}`,
+	} {
+		if _, err := StoreAccess([]byte(bad)); !errors.Is(err, ErrNoStoreKey) {
+			t.Errorf("%s: %v", bad, err)
 		}
-	}
-	t.Setenv(StoreDirEnv, "/somewhere")
-	t.Setenv(StoreKeyName, "from-the-environment-0123456789")
-	c, err := StoreAccess(nil)
-	if err != nil || c.Dir != "/somewhere" {
-		t.Errorf("from the environment: %+v %v", c, err)
 	}
 }
 
@@ -43,7 +67,7 @@ func TestOnlyADirectChatCanEarnJustDoIt(t *testing.T) {
 		"491701111111@s.whatsapp.net": "direct",
 		"123456789012345@lid":         "direct",
 	} {
-		if r := RecipientFor(id, "Anna", kind); r.NeverAuto {
+		if r := RecipientOf(id, "Anna", kind); r.Never || r.Name != "Anna" {
 			t.Errorf("%s: %+v", id, r)
 		}
 	}
@@ -57,19 +81,52 @@ func TestOnlyADirectChatCanEarnJustDoIt(t *testing.T) {
 		"120363000000000002@g.us": "direct",
 		"":                        "direct",
 	} {
-		if r := RecipientFor(id, "x", kind); !r.NeverAuto {
+		if r := RecipientOf(id, "x", kind); !r.Never {
 			t.Errorf("%s as %s can be allowed without asking: %+v", id, kind, r)
 		}
 	}
 }
 
-func TestFailures(t *testing.T) {
-	err := fmt.Errorf("wrapped: %w", NeedsConnecting("Link WhatsApp again."))
-	if !IsNeedsConnecting(err) || ErrorText("list_chats", err) != "needs_connecting: Link WhatsApp again." {
-		t.Errorf("%q", ErrorText("list_chats", err))
+func TestTheLinkIsGoneIsAResultNotAnError(t *testing.T) {
+	gone := &Gone{Reason: GoneRemoved, Text: W("Link WhatsApp again.", "Verbinde WhatsApp neu.")}
+	g, ok := AsGone(fmt.Errorf("wrapped: %w", gone))
+	if !ok || g != gone {
+		t.Fatal("a wrapped Gone is not found")
 	}
-	if IsNeedsConnecting(Fail("send_limit", "x")) {
+	if _, ok := AsGone(Fail("send_limit", "x")); ok {
 		t.Error("an ordinary failure counts as needs connecting")
+	}
+	raw, _ := json.Marshal(gone.Result())
+	if string(raw) != `{"needs_connecting":{"reason":"removed","text":{"en":"Link WhatsApp again.","de":"Verbinde WhatsApp neu."}}}` {
+		t.Errorf("%s", raw)
+	}
+	gone.Until = time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	raw, _ = json.Marshal(gone.Result())
+	if !strings.Contains(string(raw), `"until":"2026-12-20T08:00:00Z"`) {
+		t.Errorf("%s", raw)
+	}
+}
+
+func TestConnectCall(t *testing.T) {
+	var args map[string]any
+	json.Unmarshal([]byte(`{"action":"submit","session":"abc","language":"de","values":{"phone":"+49 170 1234567","other":7}}`), &args)
+	c := ReadConnectCall(args)
+	if c.Action != ActionSubmit || c.Attempt != "abc" || c.Values["phone"] != "+49 170 1234567" || len(c.Values) != 1 {
+		t.Errorf("%+v", c)
+	}
+	if c := ReadConnectCall(map[string]any{}); c.Action != "" || c.Values == nil {
+		t.Errorf("%+v", c)
+	}
+	// A step travels the way the server reads it.
+	raw, _ := json.Marshal(Failed(W("No.", "Nein."), false))
+	if string(raw) != `{"state":"failed","reason":{"en":"No.","de":"Nein."},"retry":false}` {
+		t.Errorf("%s", raw)
+	}
+}
+
+func TestFailures(t *testing.T) {
+	if got := ErrorText("list_chats", Fail("send_limit", "Too many.")); got != "send_limit: Too many." {
+		t.Errorf("%q", got)
 	}
 	// What is not a Failure is never shown: it may quote a server.
 	if got := ErrorText("read_chat", errors.New("sql: secret detail")); strings.Contains(got, "secret") || !strings.HasPrefix(got, "read_chat_failed: ") {
