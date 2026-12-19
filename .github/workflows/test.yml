@@ -1,0 +1,26 @@
+name: Test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Runs the tests with the Go version the image is built with.  The
+      # WhatsApp link is a stand-in: no account, no connection to WhatsApp.
+      - name: Run tests
+        run: scripts/test.sh
+
+      - name: Build the image
+        run: docker build -t selu-cap-whatsapp:ci capabilities/whatsapp/container

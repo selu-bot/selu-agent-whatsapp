@@ -198,11 +198,11 @@ func (s *Session) Handle(ev any) {
 			s.onMessage(m)
 		}
 	case link.EvRead:
-		s.check(s.st.MarkRead(e.Chat, e.IDs, e.Time))
+		s.check(s.st.NoteRead(e.Chat, e.IDs, e.Time))
 		s.check(s.st.SetState(e.Chat, e.IDs, store.Seen))
 		s.dropIfNothingWaits(e.Chat)
 	case link.EvChatRead:
-		s.check(s.st.MarkRead(e.Chat, nil, s.now()))
+		s.check(s.st.NoteRead(e.Chat, nil, s.now()))
 		s.check(s.st.SetState(e.Chat, nil, store.Seen))
 		s.co.Drop(e.Chat)
 	case link.EvChatName:

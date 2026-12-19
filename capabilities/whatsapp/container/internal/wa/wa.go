@@ -181,6 +181,9 @@ func (l *Link) Connect(ctx context.Context) error {
 	if cli.IsConnected() {
 		return nil
 	}
+	// A link that was stopped is only connected again because the person
+	// asked; from then on a dropped connection is repaired again.
+	cli.EnableAutoReconnect = true
 	err := cli.Connect()
 	if errors.Is(err, whatsmeow.ErrAlreadyConnected) {
 		return nil

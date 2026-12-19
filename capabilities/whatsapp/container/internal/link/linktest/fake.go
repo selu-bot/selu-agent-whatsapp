@@ -65,6 +65,33 @@ func New() *Fake {
 	}
 }
 
+// Set changes the fake while the skill may be using it.
+func (f *Fake) Set(change func(f *Fake)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	change(f)
+}
+
+// Stats is what was asked of the fake so far.
+type Stats struct {
+	Connects, Disconnects, Unlinks, GroupLookups int
+	PairCalls                                    []string
+	Sent                                         []SentMessage
+	Revoked                                      []string
+}
+
+// Stats returns what was asked of the fake so far.
+func (f *Fake) Stats() Stats {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return Stats{
+		Connects: f.Connects, Disconnects: f.Disconnects, Unlinks: f.Unlinks, GroupLookups: f.GroupLookups,
+		PairCalls: append([]string(nil), f.PairCalls...),
+		Sent:      append([]SentMessage(nil), f.Sent...),
+		Revoked:   append([]string(nil), f.Revoked...),
+	}
+}
+
 // Emit hands an event to the skill, as the link would.
 func (f *Fake) Emit(ev any) {
 	f.mu.Lock()

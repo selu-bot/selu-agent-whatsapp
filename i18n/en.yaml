@@ -1,0 +1,94 @@
+agent:
+  name: WhatsApp
+  description: Reads your WhatsApp chats, tells you what matters, and answers for you after you say yes.
+  long_description: >
+    Links your Selu to your own WhatsApp account the way WhatsApp Web does.
+    Your Selu then sees new messages in your direct chats and group messages
+    that mention you, can read a chat on request, and can send a reply once
+    you have agreed. It never starts a chat, never posts a status and never
+    marks anything as read. This is not an official WhatsApp feature: it uses
+    an unofficial route that breaks WhatsApp's terms and carries a small risk
+    of a ban. You are told the details before you link.
+
+# What a person must see before linking.  The container returns the same
+# text from "about" and link_status, with the device name filled in.
+notice:
+  title: Before you link WhatsApp
+  points:
+    - This is not an official WhatsApp feature. Your Selu links itself the way WhatsApp Web does, through an unofficial library. That breaks WhatsApp's terms of service.
+    - WhatsApp can restrict or ban an account for it. The risk is small for an established number that mostly reads, but it is real, and nobody can rule it out.
+    - Your messages and the keys of the link are kept encrypted on the machine your Selu runs on. Whoever has access to that machine and its encryption key can read them and could act as your WhatsApp account. The text of messages is also read by the AI model your Selu uses.
+    - On your phone, under Linked devices, the link appears as "Chrome (Linux)". You can remove it there at any time.
+  accept: I understand and want to link WhatsApp
+
+capabilities:
+  whatsapp:
+    tools:
+      about:
+        display_name: About this skill
+        description: What the skill is, what it never does, and what you should know before linking.
+      link_start:
+        display_name: Link WhatsApp
+        description: Link your WhatsApp account with a code you type on your phone.
+      link_status:
+        display_name: Check the link
+        description: Whether WhatsApp is linked, and why not if it isn't.
+      unlink:
+        display_name: Unlink WhatsApp
+        description: Remove the linked device and delete everything this skill kept.
+      watch_messages:
+        display_name: Watch WhatsApp
+        description: Reports new messages as they arrive, so Selu can keep an eye on WhatsApp.
+      get_message:
+        display_name: Read a message
+        description: Read one message in full.
+      read_chat:
+        display_name: Read a chat
+        description: Read the recent messages of a chat. Nothing is marked as read.
+      list_chats:
+        display_name: List chats
+        description: List your chats, newest first.
+      find_chat:
+        display_name: Find a chat
+        description: Find a chat or contact by name or number.
+      describe_chat:
+        display_name: Look up a chat
+        description: Who a message sent into a chat would reach.
+      send_message:
+        display_name: Send a message
+        description: Send a text into a direct chat where the other person has already written.
+        input:
+          text:
+            description: The message
+      send_group_message:
+        display_name: Send a message to a group
+        description: Send a text into a group you are a member of. Always asks first.
+        input:
+          text:
+            description: The message
+      delete_sent_message:
+        display_name: Delete a sent message
+        description: Delete a message this skill sent, for everyone.
+
+approval:
+  tools:
+    whatsapp__link_start:
+      label: Link WhatsApp
+      message: I want to link your WhatsApp account to your Selu.
+      done: Asked WhatsApp for a pairing code
+    whatsapp__unlink:
+      label: Unlink WhatsApp
+      message: I want to remove the WhatsApp link and delete everything kept from it.
+      done: Unlinked WhatsApp
+    whatsapp__send_message:
+      label: Send WhatsApp message
+      message: I want to send this WhatsApp message for you.
+      done: "Sent on WhatsApp: “{{text}}”"
+    whatsapp__send_group_message:
+      label: Send WhatsApp message to a group
+      message: I want to send this message into a WhatsApp group for you. Everyone in the group will see it.
+      done: "Sent to a WhatsApp group: “{{text}}”"
+    whatsapp__delete_sent_message:
+      label: Delete WhatsApp message
+      message: I want to delete this WhatsApp message for everyone.
+      done: Deleted a sent WhatsApp message for everyone

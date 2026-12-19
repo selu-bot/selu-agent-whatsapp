@@ -22,6 +22,8 @@ import (
 )
 
 func main() {
+	// What the store writes is for this process only.
+	syscall.Umask(0o077)
 	cfg := config.FromEnv()
 	srv := server.New(cfg, func(ctx context.Context, st *store.Store, cfg config.Config) (link.Link, error) {
 		return wa.New(ctx, st.DB(), store.Driver, cfg.DeviceName)

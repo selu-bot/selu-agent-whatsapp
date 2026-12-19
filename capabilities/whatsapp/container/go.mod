@@ -7,6 +7,7 @@ require (
 	go.mau.fi/whatsmeow v0.0.0-20261216173742-6986d8707c02
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (

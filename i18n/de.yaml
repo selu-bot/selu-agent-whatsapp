@@ -1,0 +1,95 @@
+agent:
+  name: WhatsApp
+  description: Liest deine WhatsApp-Chats, sagt dir, was wichtig ist, und antwortet für dich, wenn du Ja sagst.
+  long_description: >
+    Verknüpft dein Selu mit deinem eigenen WhatsApp-Konto, so wie WhatsApp
+    Web es tut. Dein Selu sieht dann neue Nachrichten in deinen Einzelchats
+    und Gruppennachrichten, in denen du erwähnt wirst, kann auf Wunsch einen
+    Chat lesen und eine Antwort senden, sobald du zugestimmt hast. Es beginnt
+    nie einen Chat, postet nie einen Status und markiert nie etwas als
+    gelesen. Das ist keine offizielle WhatsApp-Funktion: Sie nutzt einen
+    inoffiziellen Weg, der gegen die Nutzungsbedingungen von WhatsApp
+    verstößt und ein kleines Risiko einer Sperre mit sich bringt. Die
+    Einzelheiten erfährst du vor dem Verknüpfen.
+
+# Was eine Person vor dem Verknüpfen sehen muss.
+notice:
+  title: Bevor du WhatsApp verknüpfst
+  points:
+    - Das ist keine offizielle WhatsApp-Funktion. Dein Selu verknüpft sich so, wie WhatsApp Web es tut, über eine inoffizielle Bibliothek. Das verstößt gegen die Nutzungsbedingungen von WhatsApp.
+    - WhatsApp kann ein Konto dafür einschränken oder sperren. Für eine etablierte Nummer, die vor allem liest, ist das Risiko klein, aber es ist echt, und niemand kann es ausschließen.
+    - Deine Nachrichten und die Schlüssel der Verknüpfung liegen verschlüsselt auf dem Rechner, auf dem dein Selu läuft. Wer Zugriff auf diesen Rechner und seinen Schlüssel hat, kann sie lesen und könnte als dein WhatsApp-Konto handeln. Den Text der Nachrichten liest außerdem das KI-Modell, das dein Selu nutzt.
+    - Auf deinem Telefon erscheint die Verknüpfung unter „Verknüpfte Geräte“ als „Chrome (Linux)“. Dort kannst du sie jederzeit entfernen.
+  accept: Ich habe das verstanden und möchte WhatsApp verknüpfen
+
+capabilities:
+  whatsapp:
+    tools:
+      about:
+        display_name: Über diesen Skill
+        description: Was der Skill ist, was er nie tut und was du vor dem Verknüpfen wissen solltest.
+      link_start:
+        display_name: WhatsApp verknüpfen
+        description: Verknüpft dein WhatsApp-Konto mit einem Code, den du auf deinem Telefon eingibst.
+      link_status:
+        display_name: Verknüpfung prüfen
+        description: Ob WhatsApp verknüpft ist, und wenn nicht, warum.
+      unlink:
+        display_name: WhatsApp trennen
+        description: Entfernt das verknüpfte Gerät und löscht alles, was dieser Skill gespeichert hat.
+      watch_messages:
+        display_name: WhatsApp im Blick behalten
+        description: Meldet neue Nachrichten, sobald sie ankommen, damit Selu WhatsApp im Blick behält.
+      get_message:
+        display_name: Nachricht lesen
+        description: Liest eine Nachricht vollständig.
+      read_chat:
+        display_name: Chat lesen
+        description: Liest die letzten Nachrichten eines Chats. Nichts wird als gelesen markiert.
+      list_chats:
+        display_name: Chats auflisten
+        description: Listet deine Chats auf, die neuesten zuerst.
+      find_chat:
+        display_name: Chat finden
+        description: Findet einen Chat oder Kontakt nach Name oder Nummer.
+      describe_chat:
+        display_name: Chat nachschlagen
+        description: Wen eine Nachricht in einem Chat erreichen würde.
+      send_message:
+        display_name: Nachricht senden
+        description: Sendet einen Text in einen Einzelchat, in dem die andere Person schon geschrieben hat.
+        input:
+          text:
+            description: Die Nachricht
+      send_group_message:
+        display_name: Nachricht an eine Gruppe senden
+        description: Sendet einen Text in eine Gruppe, in der du Mitglied bist. Fragt immer vorher.
+        input:
+          text:
+            description: Die Nachricht
+      delete_sent_message:
+        display_name: Gesendete Nachricht löschen
+        description: Löscht eine Nachricht, die dieser Skill gesendet hat, für alle.
+
+approval:
+  tools:
+    whatsapp__link_start:
+      label: WhatsApp verknüpfen
+      message: Ich möchte dein WhatsApp-Konto mit deinem Selu verknüpfen.
+      done: WhatsApp um einen Verknüpfungscode gebeten
+    whatsapp__unlink:
+      label: WhatsApp trennen
+      message: Ich möchte die WhatsApp-Verknüpfung entfernen und alles löschen, was davon gespeichert ist.
+      done: WhatsApp getrennt
+    whatsapp__send_message:
+      label: WhatsApp-Nachricht senden
+      message: Ich möchte diese WhatsApp-Nachricht für dich senden.
+      done: "Auf WhatsApp gesendet: „{{text}}“"
+    whatsapp__send_group_message:
+      label: WhatsApp-Nachricht an eine Gruppe senden
+      message: Ich möchte diese Nachricht für dich in eine WhatsApp-Gruppe senden. Alle in der Gruppe sehen sie.
+      done: "An eine WhatsApp-Gruppe gesendet: „{{text}}“"
+    whatsapp__delete_sent_message:
+      label: WhatsApp-Nachricht löschen
+      message: Ich möchte diese WhatsApp-Nachricht für alle löschen.
+      done: Eine gesendete WhatsApp-Nachricht für alle gelöscht

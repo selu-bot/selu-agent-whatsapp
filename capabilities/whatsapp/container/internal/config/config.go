@@ -55,10 +55,6 @@ type Config struct {
 	// reported either way.
 	StoreGroupMessages bool // WA_STORE_GROUP_MESSAGES, default true
 
-	// Whether the skill connects again by itself once a temporary ban has
-	// run out.  Off: the person links (resumes) by hand.
-	ResumeAfterTempBan bool // WA_RESUME_AFTER_TEMP_BAN, default false
-
 	// How long a tool call waits for the connection before it answers from
 	// what the store holds.
 	ConnectWait time.Duration // WA_CONNECT_WAIT_S, default 20
@@ -78,7 +74,6 @@ func Default() Config {
 		ExcerptLen:         160,
 		MaxTextLen:         4096,
 		StoreGroupMessages: true,
-		ResumeAfterTempBan: false,
 		ConnectWait:        20 * time.Second,
 	}
 }
@@ -99,7 +94,6 @@ func FromEnv() Config {
 	c.ExcerptLen = number("WA_EXCERPT_LEN", c.ExcerptLen)
 	c.MaxTextLen = number("WA_MAX_TEXT_LEN", c.MaxTextLen)
 	c.StoreGroupMessages = flag("WA_STORE_GROUP_MESSAGES", c.StoreGroupMessages)
-	c.ResumeAfterTempBan = flag("WA_RESUME_AFTER_TEMP_BAN", c.ResumeAfterTempBan)
 	c.ConnectWait = seconds("WA_CONNECT_WAIT_S", c.ConnectWait)
 	return c
 }

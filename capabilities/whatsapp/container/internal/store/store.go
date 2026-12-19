@@ -413,9 +413,9 @@ func (s *Store) SetState(chat string, ids []string, state int) error {
 	return nil
 }
 
-// MarkRead records that the person read messages on their phone.  ids nil:
+// NoteRead records that the person read messages on their phone.  ids nil:
 // every incoming message of the chat up to t.
-func (s *Store) MarkRead(chat string, ids []string, t time.Time) error {
+func (s *Store) NoteRead(chat string, ids []string, t time.Time) error {
 	if ids == nil {
 		_, err := s.db.Exec("UPDATE selu_messages SET read_at = ? WHERE chat_id = ? AND from_me = 0 AND read_at = 0 AND ts <= ?",
 			unix(t), chat, unix(t))

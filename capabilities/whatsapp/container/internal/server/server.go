@@ -146,8 +146,11 @@ func decode(raw []byte) (map[string]any, bool) {
 		return map[string]any{}, true
 	}
 	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, false
+	}
+	if out == nil { // JSON null
+		out = map[string]any{}
 	}
 	return out, true
 }
