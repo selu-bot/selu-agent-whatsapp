@@ -1,0 +1,183 @@
+// Package linktest is a stand-in for the WhatsApp link: it records what
+// the skill asks of it and answers as it is told.  Nothing in it talks to
+// a network.
+package linktest
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"selu-agent-whatsapp/internal/link"
+)
+
+// SentMessage is one call of SendText.
+type SentMessage struct {
+	Chat, Text string
+	Quote      *link.Quote
+}
+
+// Fake implements link.Link.
+type Fake struct {
+	mu      sync.Mutex
+	handler func(any)
+
+	IsLinked    bool
+	IsConnected bool
+	Number      string
+
+	// What the phone knows.
+	Muted, Archived map[string]bool
+	AddressBook     map[string]string // id → name
+	PushNames       map[string]string
+	Groups          map[string]link.GroupFacts
+	GroupErr        error
+
+	// What the next calls answer.
+	ConnectErr error
+	SendErr    error
+	RevokeErr  error
+	PairErr    error
+	UnlinkErr  error
+	Codes      []string // pairing codes handed out in order
+
+	// What was asked.
+	Connects     int
+	Disconnects  int
+	PairCalls    []string // "phone|device|fresh"
+	Sent         []SentMessage
+	Revoked      []string // "chat/id"
+	Unlinks      int
+	GroupLookups int
+	nextID       int
+}
+
+var _ link.Link = (*Fake)(nil)
+
+// New returns a linked, not yet connected fake.
+func New() *Fake {
+	return &Fake{
+		IsLinked: true, Number: "+491700000000",
+		Muted: map[string]bool{}, Archived: map[string]bool{},
+		AddressBook: map[string]string{}, PushNames: map[string]string{},
+		Groups: map[string]link.GroupFacts{},
+	}
+}
+
+// Emit hands an event to the skill, as the link would.
+func (f *Fake) Emit(ev any) {
+	f.mu.Lock()
+	h := f.handler
+	f.mu.Unlock()
+	if h != nil {
+		h(ev)
+	}
+}
+
+func (f *Fake) SetHandler(h func(any)) { f.mu.Lock(); f.handler = h; f.mu.Unlock() }
+
+func (f *Fake) Linked() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.IsLinked }
+
+func (f *Fake) Account() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.IsLinked {
+		return ""
+	}
+	return f.Number
+}
+
+func (f *Fake) Connected() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.IsConnected }
+
+func (f *Fake) Connect(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Connects++
+	if f.ConnectErr != nil {
+		return f.ConnectErr
+	}
+	if f.IsLinked {
+		f.IsConnected = true
+	}
+	return nil
+}
+
+func (f *Fake) Disconnect() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Disconnects++
+	f.IsConnected = false
+}
+
+func (f *Fake) PairingCode(_ context.Context, phone, deviceName string, fresh bool) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.PairCalls = append(f.PairCalls, fmt.Sprintf("%s|%s|%v", phone, deviceName, fresh))
+	if f.PairErr != nil {
+		return "", f.PairErr
+	}
+	if len(f.Codes) == 0 {
+		return "AAAA-BBBB", nil
+	}
+	code := f.Codes[0]
+	f.Codes = f.Codes[1:]
+	return code, nil
+}
+
+func (f *Fake) Unlink(context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Unlinks++
+	f.IsLinked, f.IsConnected = false, false
+	if f.UnlinkErr != nil {
+		return false, f.UnlinkErr
+	}
+	return true, nil
+}
+
+func (f *Fake) SendText(_ context.Context, chat, text string, quote *link.Quote) (link.Sent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.SendErr != nil {
+		return link.Sent{}, f.SendErr
+	}
+	f.Sent = append(f.Sent, SentMessage{Chat: chat, Text: text, Quote: quote})
+	f.nextID++
+	return link.Sent{ID: fmt.Sprintf("SENT%d", f.nextID), Time: time.Time{}}, nil
+}
+
+func (f *Fake) Revoke(_ context.Context, chat, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.RevokeErr != nil {
+		return f.RevokeErr
+	}
+	f.Revoked = append(f.Revoked, chat+"/"+id)
+	return nil
+}
+
+func (f *Fake) ChatState(_ context.Context, chat string) (bool, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.Muted[chat], f.Archived[chat]
+}
+
+func (f *Fake) Contact(_ context.Context, id string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if name, ok := f.AddressBook[id]; ok {
+		return name, true
+	}
+	return f.PushNames[id], false
+}
+
+func (f *Fake) Group(_ context.Context, chat string) (link.GroupFacts, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.GroupLookups++
+	if f.GroupErr != nil {
+		return link.GroupFacts{}, f.GroupErr
+	}
+	return f.Groups[chat], nil
+}
