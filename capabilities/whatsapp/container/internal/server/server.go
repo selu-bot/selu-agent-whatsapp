@@ -225,7 +225,7 @@ func (s *Server) call(ctx context.Context, tool string, a args, contextJSON []by
 			Quote:   a.flag("quote"),
 		})
 	case "delete_sent_message":
-		return sess.DeleteSent(ctx, a.text("message"))
+		return sess.DeleteSent(ctx, a.text(contract.DeleteArgument))
 	}
 	return nil, contract.Fail("unknown_tool", "Unknown tool: %s.", tool)
 }

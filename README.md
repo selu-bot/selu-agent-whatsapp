@@ -14,7 +14,8 @@ Links a person's own WhatsApp account to their Selu as a linked device, the way 
 | **Never watches** | Status, channels, broadcast lists, bots, view-once content. Media and voice notes are named (`[image]`), never fetched. |
 | **Tells** | One item per burst in a chat, with sender, chat, time and a short excerpt. The full text is fetched on demand. If the person reads or answers on the phone before the burst is reported, nothing is reported. |
 | **Reads on request** | A chat, the list of recent chats, a contact or chat by name or number. The last 14 days are kept. |
-| **Sends** | A text into a direct chat where the other person has already written (asks first), or into a group the person is a member of (asks every time, and can never be switched to "just do it"). A reply goes only to the chat its message came from. At most 5 messages an hour. Undo is "delete for everyone". |
+| **Sends** | A text into a direct chat where the other person has already written (asks first), or into a group the person is a member of (asks every time, and can never be switched to "just do it"). A reply goes only to the chat its message came from. At most 5 messages an hour. |
+| **Deletes** | A message the skill itself sent, for everyone, for about two days (asks every time, and can never be switched to "just do it"). The same delete is the Undo of a sent message under "What I did"; a tap there is the person's own word and deletes without a question. |
 | **Never does** | Start a chat, post a status, forward, delete other people's messages, join a group, mark anything read, show typing, appear online. |
 
 ## Layout
@@ -66,10 +67,10 @@ If the device name changes, change it in the notice in `i18n/*.yaml` too; a test
 | **Container** | `sharing.mode: person`: chat, the Selu's own looks and the three listener streams reach one process, which holds the one connection WhatsApp allows. A call with another person's key is refused. |
 | **Linking** | `connect.tool: link_account`, which the model never sees. `start` shows the notice and the field for the phone number (or is done at once if the link is still there); `submit` asks WhatsApp for a pairing code; `poll` never contacts WhatsApp and answers the same step while nothing changed; `refresh` gets another code; `cancel` gives up a link that is not made; `disconnect` removes the linked device at WhatsApp before the server wipes the store. A code that ran out closes its login connection by itself, and the attempt is forgotten after 20 minutes. |
 | **Link gone** | Every tool and every listener stream answers with the reserved key `needs_connecting` (reason, a sentence in English and German, and `until` while a temporary ban runs). The server then stops calling and shows one card. |
-| **Asking** | Both send tools declare `draft` (the text can be changed, what it answers is shown) and `recipient` (`chat_id`, `chat_name`). Direct chats can earn "just do it" per contact. The group tool is `destructive`, rules out every recipient (`never: ["*"]`) and says `recipient.never: true` in each result. |
+| **Asking** | Both send tools declare `draft` (the text can be changed, what it answers is shown) and `recipient` (`chat_id`, `chat_name`). Direct chats can earn "just do it" per contact. The group tool is `destructive`, rules out every recipient (`never: ["*"]`) and says `recipient.never: true` in each result. `delete_sent_message` declares `recipient` too, with the message as key and `never: ["*"]`: it asks every time, earns nothing, and an allowance for sending to a contact does not reach it (allowances are kept per tool and key). |
 | **Listeners** | Three, one per kind, because a listener emits one kind. They share the person's container and count once against the Selu's ceiling. |
 
-One thing the skill can't decide: an administrator who sets the tool policy of `send_group_message` to "Allow" (System > Skills) switches the question off for groups. The server does not let `never` overrule a chosen policy.
+Since the server asks for every tool that declares `recipient` whatever is set (independence level, a policy of Allow by the person or the administrator), none of the three can be switched to run unasked; the policy screen offers only "Ask me first" and "Block" for them. An Undo the person taps is not a model's call: the server runs the tool the send result named without a policy check.
 
 ## Testing
 

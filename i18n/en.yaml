@@ -60,7 +60,7 @@ capabilities:
             description: The message
       delete_sent_message:
         display_name: Delete a sent message
-        description: Delete a message this skill sent, for everyone.
+        description: Delete a message this skill sent, for everyone. Always asks first.
 
 approval:
   tools:

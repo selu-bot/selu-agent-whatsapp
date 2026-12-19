@@ -181,6 +181,9 @@ func TestDraftAndRecipientOfTheSendTools(t *testing.T) {
 		m := raw.(map[string]any)
 		name := m["name"].(string)
 		sends := name == rules.ToolSendDirect || name == rules.ToolSendGroup
+		if name == "delete_sent_message" {
+			continue // TestDeletingAlwaysAsks
+		}
 		if !sends {
 			if m["draft"] != nil || m["recipient"] != nil {
 				t.Errorf("%s declares a draft or a recipient", name)
@@ -243,6 +246,72 @@ func TestDraftAndRecipientOfTheSendTools(t *testing.T) {
 				if !ruledOut(key) {
 					t.Errorf("%s: \"just do it\" could be earned for %s", name, key)
 				}
+			}
+		}
+	}
+}
+
+// Jan's decision: deleting a sent message always asks, like sending.  The
+// server asks for a tool that declares a recipient at every level of
+// independence and under every policy but Block, and every time when each
+// key is ruled out.  Without the declaration the class "external" runs
+// unasked for a person at "trusted".
+func TestDeletingAlwaysAsks(t *testing.T) {
+	var m map[string]any
+	for _, raw := range load(t, "capabilities", "whatsapp", "manifest.yaml")["tools"].([]any) {
+		if raw.(map[string]any)["name"] == "delete_sent_message" {
+			m = raw.(map[string]any)
+		}
+	}
+	if m == nil {
+		t.Fatal("no delete_sent_message")
+	}
+	tl := tools(t)["delete_sent_message"]
+	if tl.risk == "read" || tl.risk == "write" || tl.policy != "ask" {
+		t.Errorf("deleting could run without asking: %s / %s", tl.risk, tl.policy)
+	}
+	// The key is an argument every call carries: a call without it would
+	// still be asked about, but this way the question is about one message.
+	if dig(m, "recipient", "key") != contract.DeleteArgument {
+		t.Fatalf("recipient %v: the server only asks whatever is set for a tool that declares one", m["recipient"])
+	}
+	if dig(tl.properties[contract.DeleteArgument], "type") != "string" || strings.Join(tl.required, ",") != contract.DeleteArgument {
+		t.Errorf("%s must be a required string argument; required: %v", contract.DeleteArgument, tl.required)
+	}
+	// No name: "just do it" is never offered without one.
+	if dig(m, "recipient", "name") != nil {
+		t.Errorf("recipient name %v: nothing is to be offered for deleting", dig(m, "recipient", "name"))
+	}
+	never := asList(dig(m, "recipient", "never"))
+	if len(never) != 1 || never[0] != "*" {
+		t.Fatalf("never %v: every message must be ruled out", never)
+	}
+	// What a send result hands back as its undo is ruled out, for a direct
+	// chat and for a group.
+	for _, chat := range []string{"491701111111@s.whatsapp.net", "123456789012345@lid", "120363000000000001@g.us"} {
+		if !globMatches(never[0].(string), rules.Ref(chat, "3EB0ABCDEF")) {
+			t.Errorf("deleting in %s could earn \"just do it\"", chat)
+		}
+	}
+	// It is not the key of the send tools: an allowance is kept per tool
+	// and key, so one for sending to a contact can't be one for deleting.
+	if contract.DeleteArgument == contract.RecipientArgument {
+		t.Error("deleting shares its recipient key with sending")
+	}
+	if m["draft"] != nil {
+		t.Error("deleting declares a draft")
+	}
+	if !strings.Contains(tl.description, "always asks") {
+		t.Error("the delete tool does not say that it always asks")
+	}
+	for _, file := range []string{"agent.md", "agent.de.md"} {
+		text := read(t, file)
+		for _, want := range map[string][]string{
+			"agent.md":    {"Deleting a sent message is always asked about", "Undo"},
+			"agent.de.md": {"vor dem Löschen einer gesendeten Nachricht wird immer gefragt", "Rückgängig"},
+		}[file] {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s does not say: %s", file, want)
 			}
 		}
 	}

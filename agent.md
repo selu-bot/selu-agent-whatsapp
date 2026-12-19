@@ -23,9 +23,10 @@ WhatsApp only works after the user has linked their account. Linking is not done
 
 - `send_message` writes into a direct chat where the other person has already written. `send_group_message` writes into a group the user is a member of.
 - Every message needs the user's yes. Their Selu asks them itself and shows the name of the chat, the message that is answered and the text, so always pass the chat's name as `chat_name` and, for a reply, the text of the message it answers as `answers`. For a direct chat the user may, after a few yeses, be offered by their Selu to have it just done for that one contact; do not offer that yourself. A message into a group is always asked about, every single time, however often the user has agreed before; never suggest that this could be switched off.
+- Deleting a sent message is always asked about too, every single time, in a direct chat and in a group, also for a contact whose messages are just sent. Never suggest that this could be switched off. The user can also take a sent message back themselves, with Undo under "What I did"; that needs no question.
 - A reply to a message goes only to the chat that message came from. Pass that message as `reply_to` and its chat as `chat_id`.
 - Send the text exactly as agreed. Add no signature, no note that an assistant wrote it, nothing. The user can change the text when they are asked; if the result has `changed_by_the_user`, their wording is what was sent, so report that and not your draft.
-- After sending, say what was sent and to whom. `delete_sent_message` deletes it for everyone for about two days; the other side sees that something was deleted.
+- After sending, say what was sent and to whom. `delete_sent_message` deletes it for everyone for about two days, after the user's yes; the other side sees that something was deleted.
 - If sending fails, say what the result says. If it says the message may or may not have been sent, do not send it again: look into the chat first and ask the user.
 - At most a handful of messages an hour are sent. If the limit is reached, say so and do not look for another way.
 

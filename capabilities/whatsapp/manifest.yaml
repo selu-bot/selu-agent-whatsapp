@@ -251,13 +251,23 @@ tools:
       name: chat_name
       never: ["*"]
 
+  # Deleting for everyone can't be taken back either, so it is a question
+  # every time, in a direct chat and in a group.  A tool that declares
+  # "recipient" is allowed per recipient and never as a whole: no level of
+  # independence and no policy of Allow runs it unasked.  Its recipient is
+  # the message itself, and every one is declared "never", so nothing can
+  # be earned for it; "just do it" for send_message is kept for that tool
+  # and its chat and does not reach this one.  There is no name on purpose.
+  # When the person taps Undo under "What I did", the server runs this tool
+  # on their word, without a question.
   - name: delete_sent_message
     description: >
       Delete a message this skill sent, for everyone ("delete for
-      everyone"). Works for about two days after sending; the other side
-      sees that a message was deleted and may have read it before. It can't
-      delete anything else: not other people's messages, and not what the
-      person wrote on their phone.
+      everyone"). This always asks the person first, every time. Works for
+      about two days after sending; the other side sees that a message was
+      deleted and may have read it before. It can't delete anything else:
+      not other people's messages, and not what the person wrote on their
+      phone.
     input_schema:
       type: object
       properties:
@@ -268,6 +278,9 @@ tools:
         - message
     risk: external
     recommended_policy: ask
+    recipient:
+      key: message
+      never: ["*"]
 
 # WhatsApp's own hosts and nothing else, through the egress proxy:
 # web.whatsapp.com is the connection itself; *.whatsapp.net is where

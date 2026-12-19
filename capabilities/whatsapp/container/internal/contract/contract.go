@@ -5,7 +5,8 @@
 // nothing of how the server hands things over.
 //
 // What the manifest declares for each of them is in manifest.yaml (store,
-// sharing, connect, and draft / recipient on the send tools).
+// sharing, connect, draft / recipient on the send tools, and recipient on
+// the delete tool).
 //
 // # The private store
 //
@@ -48,6 +49,10 @@
 // send result carries the reserved top-level key "recipient" with the
 // chat's real name and, for anything that is not a direct chat, never:
 // true (RecipientOf).
+//
+// delete_sent_message declares a recipient as well, so that the server
+// asks for it whatever is set: its key is the message (DeleteArgument) and
+// every key is ruled out, so it asks every time and earns nothing.
 //
 // The top-level result keys "needs_connecting", "recipient" and
 // "changed_by_the_user" are the server's; no result uses them otherwise.
@@ -323,6 +328,9 @@ const (
 	// RecipientNameArgument holds the name the person knows the chat by;
 	// the server shows it with the question and the tool ignores it.
 	RecipientNameArgument = "chat_name"
+	// DeleteArgument is the argument of delete_sent_message that names the
+	// message; the manifest declares it as that tool's recipient key.
+	DeleteArgument = "message"
 	// RecipientKey is the reserved top-level key of a send result.
 	RecipientKey = "recipient"
 )

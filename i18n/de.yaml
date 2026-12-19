@@ -61,7 +61,7 @@ capabilities:
             description: Die Nachricht
       delete_sent_message:
         display_name: Gesendete Nachricht löschen
-        description: Löscht eine Nachricht, die dieser Skill gesendet hat, für alle.
+        description: Löscht eine Nachricht, die dieser Skill gesendet hat, für alle. Fragt immer vorher.
 
 approval:
   tools:
