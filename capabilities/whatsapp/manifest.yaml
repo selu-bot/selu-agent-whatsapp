@@ -340,6 +340,7 @@ proactivity:
       detail:
         tool: get_message
         args: { message: "{{message}}" }
+        dealt_with: "$.answered_since"
 
     - kind: group_mention
       label: { en: "Mention in a WhatsApp group", de: "Erwähnung in einer WhatsApp-Gruppe" }
@@ -370,6 +371,7 @@ proactivity:
       detail:
         tool: get_message
         args: { message: "{{message}}" }
+        dealt_with: "$.answered_since"
 
     - kind: new_contact
       label: { en: "Someone new wrote on WhatsApp", de: "Jemand Neues hat auf WhatsApp geschrieben" }
