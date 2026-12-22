@@ -211,7 +211,21 @@ func TestConnectStepOverTheWire(t *testing.T) {
 		!strings.Contains(en(step["text"]), "not an official") || step["text"].(map[string]any)["de"] == "" || en(field["label"]) == "" {
 		t.Fatalf("start: %v", step)
 	}
-	step = call("submit", map[string]any{"phone": "+49 170 1234567"})
+	// The number comes back in its international form with one field that
+	// may stay empty; going on with it empty is the yes.
+	step = call("submit", map[string]any{"phone": "+49 0170 1234567"})
+	field = step["fields"].([]any)[0].(map[string]any)
+	if step["state"] != "input" || field["name"] != "correction" || field["type"] != "phone" || field["required"] != false ||
+		!strings.Contains(en(step["text"]), "+49 170 1234567") || !strings.Contains(en(step["title"]), "+49 170 1234567") {
+		t.Fatalf("number shown back: %v", step)
+	}
+	if n := len(r.fake.Stats().PairCalls); n != 0 {
+		t.Fatalf("a code was asked for before the yes")
+	}
+	step = call("submit", map[string]any{})
+	if got := r.fake.Stats().PairCalls; len(got) != 1 || !strings.HasPrefix(got[0], "491701234567|") {
+		t.Fatalf("code asked with %v", got)
+	}
 	if step["state"] != "show" || step["code"] != "AAAA-BBBB" || step["can_refresh"] != true || step["poll_after_s"] != float64(2) {
 		t.Fatalf("submit: %v", step)
 	}
@@ -225,6 +239,11 @@ func TestConnectStepOverTheWire(t *testing.T) {
 	r.fake.Emit(link.EvPaired{Account: "+491700000000"})
 	if step = call("poll", nil); step["state"] != "done" || step["account"] != "+491700000000" {
 		t.Fatalf("after pairing: %v", step)
+	}
+	// A failed step says why to the person and, as a code, to the server's
+	// log.
+	if step = call("cancel", nil); step["state"] != "failed" || step["reason_code"] != "cancelled" || en(step["reason"]) == "" {
+		t.Fatalf("cancel: %v", step)
 	}
 	// Disconnect: the device is removed at WhatsApp, and every tool then
 	// says the link is gone.

@@ -118,8 +118,14 @@ func TestConnectCall(t *testing.T) {
 		t.Errorf("%+v", c)
 	}
 	// A step travels the way the server reads it.
-	raw, _ := json.Marshal(Failed(W("No.", "Nein."), false))
-	if string(raw) != `{"state":"failed","reason":{"en":"No.","de":"Nein."},"retry":false}` {
+	raw, _ := json.Marshal(Failed("too_many_codes", W("No.", "Nein."), false))
+	if string(raw) != `{"state":"failed","reason":{"en":"No.","de":"Nein."},"reason_code":"too_many_codes","retry":false}` {
+		t.Errorf("%s", raw)
+	}
+	// A field that may stay empty says so: the server takes a field
+	// without "required" as required.
+	raw, _ = json.Marshal(Field{Name: "correction", Type: "phone", Label: W("a", "b")})
+	if !strings.Contains(string(raw), `"required":false`) {
 		t.Errorf("%s", raw)
 	}
 }

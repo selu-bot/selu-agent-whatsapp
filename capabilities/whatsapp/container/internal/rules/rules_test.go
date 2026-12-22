@@ -293,22 +293,108 @@ func TestPairingExpiry(t *testing.T) {
 	}
 }
 
-func TestNormalizePhone(t *testing.T) {
-	for in, want := range map[string]string{
-		"+49 170 1234567":    "491701234567",
-		"0049 170 1234567":   "491701234567",
-		"49-170-1234567":     "491701234567",
-		" +1 (415) 555 0100": "14155550100",
+func TestCheckPhone(t *testing.T) {
+	type want struct {
+		digits, shown, dropped string
+		noPlus, unusual        bool
+	}
+	for in, w := range map[string]want{
+		// Plus sign, 00, spaces, dashes, dots, slashes and brackets.
+		"+49 171 2345678":           {digits: "491712345678", shown: "+49 171 2345678"},
+		"0049 171 2345678":          {digits: "491712345678", shown: "+49 171 2345678"},
+		"+49-171-2345678":           {digits: "491712345678", shown: "+49 171 2345678"},
+		"+49 (171) 234.56/78":       {digits: "491712345678", shown: "+49 171 2345678"},
+		"  +491712345678  ":         {digits: "491712345678", shown: "+49 171 2345678"},
+		"(+49) 171 2345678":         {digits: "491712345678", shown: "+49 171 2345678"},
+		"+49\u00a0171\u00a02345678": {digits: "491712345678", shown: "+49 171 2345678"},
+		" +1 (415) 555 0100":        {digits: "14155550100", shown: "+1 415-555-0100"},
+		// The 0 that is only dialled inside the country, left in after the
+		// country code: dropped, and said.
+		"+49 0171 2345678":   {digits: "491712345678", shown: "+49 171 2345678", dropped: "0"},
+		"+49 (0)171 2345678": {digits: "491712345678", shown: "+49 171 2345678", dropped: "0"},
+		"0049 0171 2345678":  {digits: "491712345678", shown: "+49 171 2345678", dropped: "0"},
+		"+43 0664 1234567":   {digits: "436641234567", shown: "+43 664 1234567", dropped: "0"},
+		"+44 07911 123456":   {digits: "447911123456", shown: "+44 7911 123456", dropped: "0"},
+		"+33 06 12 34 56 78": {digits: "33612345678", shown: "+33 6 12 34 56 78", dropped: "0"},
+		"+41 079 123 45 67":  {digits: "41791234567", shown: "+41 79 123 45 67", dropped: "0"},
+		"+31 06 12345678":    {digits: "31612345678", shown: "+31 6 12345678", dropped: "0"},
+		// Other countries' prefixes for calls inside the country.
+		"+7 8 912 345 67 89": {digits: "79123456789", shown: "+7 912 345-67-89", dropped: "8"},
+		"+36 06 20 123 4567": {digits: "36201234567", shown: "+36 20 123 4567", dropped: "06"},
+		// Italy keeps its 0: it is part of the number.
+		"+39 02 12345678": {digits: "390212345678", shown: "+39 02 1234 5678"},
+		// No plus, but a country code and a number in use there.
+		"49 171 2345678":  {digits: "491712345678", shown: "+49 171 2345678", noPlus: true},
+		"49 0171 2345678": {digits: "491712345678", shown: "+49 171 2345678", noPlus: true, dropped: "0"},
+		// A length the country has, in no range in use: taken, and marked.
+		"+49 171 23456": {digits: "4917123456", shown: "+49 17123456", unusual: true},
 	} {
-		got, fail := NormalizePhone(in)
-		if fail != nil || got != want {
-			t.Errorf("NormalizePhone(%q) = %q, %v; want %q", in, got, fail, want)
+		p, problem := CheckPhone(in)
+		if problem != nil {
+			t.Errorf("CheckPhone(%q) refused: %s", in, problem.Code)
+			continue
+		}
+		if p.Digits != w.digits || p.Shown != w.shown || p.Dropped != w.dropped || p.NoPlus != w.noPlus || p.Unusual != w.unusual {
+			t.Errorf("CheckPhone(%q) = %+v, want %+v", in, p, w)
+		}
+		if strings.HasPrefix(p.Digits, "0") || strings.Trim(p.Digits, "0123456789") != "" {
+			t.Errorf("CheckPhone(%q): %q is not what WhatsApp is asked with", in, p.Digits)
 		}
 	}
-	for _, bad := range []string{"", "0170 1234567", "12345", "anna", "+49 170 12345678901234"} {
-		if _, fail := NormalizePhone(bad); fail == nil || fail.Code != "phone_invalid" {
-			t.Errorf("NormalizePhone(%q) accepted", bad)
+	for in, code := range map[string]string{
+		"":                       PhoneNoNumber,
+		"anna":                   PhoneNoNumber,
+		"+49 171 2345678 x":      PhoneNoNumber,
+		"+49 171 +2345678":       PhoneNoNumber,
+		"0171 2345678":           PhoneNational, // no country code
+		"(0171) 2345678":         PhoneNational,
+		"171 2345678":            PhoneNoPlus, // no country code and no 0 either
+		"1712345678":             PhoneNoPlus,
+		"+0171 2345678":          PhoneCountry,
+		"000171 2345678":         PhoneCountry,
+		"+999 123456789":         PhoneCountry,
+		"+49 17":                 PhoneShort,
+		"12345":                  PhoneShort,
+		"+1 415 555 010":         PhoneShort,
+		"+1 415 555 01000":       PhoneLong,
+		"+49 171 23456789012345": PhoneLong,
+	} {
+		p, problem := CheckPhone(in)
+		if problem == nil {
+			t.Errorf("CheckPhone(%q) was taken as %+v", in, p)
+			continue
 		}
+		if problem.Code != code {
+			t.Errorf("CheckPhone(%q) refused as %s, want %s", in, problem.Code, code)
+		}
+		if problem.Words == nil || problem.Words.EN == "" || problem.Words.DE == "" || !strings.Contains(problem.Words.EN, PhoneExample) || !strings.Contains(problem.Words.DE, PhoneExample) {
+			t.Errorf("CheckPhone(%q): the sentence does not say how to write it in both languages: %+v", in, problem.Words)
+		}
+	}
+}
+
+func TestPhoneNotesSayWhatWasChanged(t *testing.T) {
+	said := func(in string) (en, de string) {
+		p, problem := CheckPhone(in)
+		if problem != nil {
+			t.Fatalf("%q refused", in)
+		}
+		for _, n := range PhoneNotes(p) {
+			en, de = en+n.EN+" ", de+n.DE+" "
+		}
+		return en, de
+	}
+	if en, de := said("+49 171 2345678"); en != "" || de != "" {
+		t.Errorf("a number written right is commented: %q", en)
+	}
+	if en, de := said("+49 0171 2345678"); !strings.Contains(en, "after the country code +49") || !strings.Contains(en, "left it out") || !strings.Contains(de, "weggelassen") {
+		t.Errorf("dropped 0: %q %q", en, de)
+	}
+	if en, de := said("49 171 2345678"); !strings.Contains(en, "without +") || !strings.Contains(en, "49 as the country code") || !strings.Contains(de, "ohne +") {
+		t.Errorf("no plus: %q %q", en, de)
+	}
+	if en, de := said("+49 171 23456"); !strings.Contains(en, "Careful") || !strings.Contains(de, "Achtung") {
+		t.Errorf("unusual: %q %q", en, de)
 	}
 }
 

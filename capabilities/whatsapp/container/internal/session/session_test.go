@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"reflect"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -744,10 +747,34 @@ func checkStep(t *testing.T, s contract.Step) {
 	}
 }
 
-// askCode starts an attempt and submits the number.
+// submit sends what the person typed into the fields of an input step.
+func submit(t *testing.T, w *world, values map[string]string) contract.Step {
+	t.Helper()
+	res, err := w.s.Link(ctx, contract.ConnectCall{Action: contract.ActionSubmit, Attempt: "attempt-1", Values: values})
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	s, ok := res.(contract.Step)
+	if !ok {
+		t.Fatalf("submit answered %T, not a step", res)
+	}
+	checkStep(t, s)
+	return s
+}
+
+// shownBack reports whether a step is the number shown back for a yes.
+func shownBack(s contract.Step) bool {
+	return s.State == contract.StateInput && len(s.Fields) == 1 && s.Fields[0].Name == "correction"
+}
+
+// askCode submits the number and says yes to it when it is shown back.
 func askCode(t *testing.T, w *world, phone string) contract.Step {
 	t.Helper()
-	return connect(t, w, contract.ActionSubmit, phone)
+	s := connect(t, w, contract.ActionSubmit, phone)
+	if !shownBack(s) {
+		return s
+	}
+	return submit(t, w, map[string]string{})
 }
 
 func TestLinkingShowsTheNoticeBeforeAnythingElse(t *testing.T) {
@@ -774,7 +801,8 @@ func TestLinkingShowsTheNoticeBeforeAnythingElse(t *testing.T) {
 	}
 	// A number without its country code: the same step again, saying why.
 	s = connect(t, w, contract.ActionSubmit, "0170 1234567")
-	if s.State != contract.StateInput || !strings.HasPrefix(s.Text.EN, "That is not a phone number") || !strings.Contains(s.Text.EN, "not an official") {
+	if s.State != contract.StateInput || s.Fields[0].Name != "phone" || !strings.HasPrefix(s.Text.EN, "The number needs its country code") ||
+		!strings.Contains(s.Text.EN, "+49 171 2345678 instead of 0171 2345678") || !strings.Contains(s.Text.EN, "not an official") {
 		t.Fatalf("national number: %+v", s)
 	}
 	if len(w.fake.Stats().PairCalls) != 0 {
@@ -985,7 +1013,7 @@ func TestPasskeyStepIsSaidPlainly(t *testing.T) {
 	askCode(t, w, "+49 170 1234567")
 	w.fake.Emit(link.EvPasskeyRequired{})
 	st := connect(t, w, contract.ActionPoll)
-	if st.State != contract.StateFailed || st.Code != "" || !*st.Retry {
+	if st.State != contract.StateFailed || st.Code != "" || !*st.Retry || st.ReasonCode != "passkey_required" {
 		t.Fatalf("status: %+v", st)
 	}
 	for _, must := range []string{"passkey", "nothing was linked", "Settings"} {
@@ -1000,32 +1028,397 @@ func TestPasskeyStepIsSaidPlainly(t *testing.T) {
 }
 
 func TestPairingErrorsAreStepsAPersonCanReadNeverErrors(t *testing.T) {
-	for code, want := range map[string]struct {
+	for _, c := range []struct {
+		err   link.Error
 		state string
+		code  string
 		retry bool
 		says  string
 	}{
-		link.ErrNameRejected: {contract.StateFailed, false, "refused the name"},
-		link.ErrPhoneInvalid: {contract.StateInput, false, "not a phone number"},
-		link.ErrRateLimited:  {contract.StateFailed, true, "too many codes"},
-		link.ErrNotConnected: {contract.StateFailed, true, "could not be reached"},
+		// What WhatsApp refuses with a status is said as that, and no
+		// cause is claimed that WhatsApp did not name.
+		{link.Error{Code: link.ErrRefused, Status: 400, Detail: "bad-request"}, contract.StateFailed, "whatsapp_refused_400", true, "did not say why (status 400)"},
+		{link.Error{Code: link.ErrRefused, Status: 403, Detail: "forbidden"}, contract.StateFailed, "whatsapp_refused_403", true, "did not say why (status 403)"},
+		{link.Error{Code: link.ErrRefused, Status: 503, Detail: "service-unavailable"}, contract.StateFailed, "whatsapp_refused_503", true, "did not say why (status 503)"},
+		{link.Error{Code: link.ErrRefused}, contract.StateFailed, "whatsapp_refused_unknown", true, "did not say why."},
+		{link.Error{Code: link.ErrRateLimited, Status: 429, Detail: "rate-overlimit"}, contract.StateFailed, "too_many_codes", true, "too many codes"},
+		{link.Error{Code: link.ErrNotConnected}, contract.StateFailed, "whatsapp_unreachable", true, "could not be reached"},
+		{link.Error{Code: link.ErrNoLoginOffer}, contract.StateFailed, "no_login_offer", true, "could not be reached"},
+		{link.Error{Code: link.ErrNoAnswer}, contract.StateFailed, "no_code_in_time", true, "could not be reached"},
+		{link.Error{Code: link.ErrConnectionLost}, contract.StateFailed, "connection_lost", true, "connection to WhatsApp dropped"},
+		{link.Error{Code: link.ErrUnexpectedAnswer}, contract.StateFailed, "unexpected_answer", true, "does not understand"},
+		{link.Error{Code: link.ErrPhoneInvalid}, contract.StateInput, "", false, "not a phone number"},
 	} {
 		w := unlinked(t)
-		w.fake.Set(func(f *linktest.Fake) { f.PairErr = &link.Error{Code: code, Detail: "iq error 400 from whatsmeow"} })
+		err := c.err
+		if err.Detail == "" {
+			err.Detail = "iq error from whatsmeow"
+		}
+		w.fake.Set(func(f *linktest.Fake) { f.PairErr = &err })
 		connect(t, w, contract.ActionStart)
 		s := askCode(t, w, "+49 170 1234567")
 		said := s.Reason
 		if s.State == contract.StateInput {
 			said = s.Text
 		}
-		if s.State != want.state || !strings.Contains(said.EN, want.says) || strings.Contains(said.EN, "whatsmeow") {
-			t.Errorf("%s: %+v", code, s)
+		if s.State != c.state || s.ReasonCode != c.code || !strings.Contains(said.EN, c.says) || strings.Contains(said.EN, "whatsmeow") || strings.Contains(said.DE, "whatsmeow") {
+			t.Errorf("%+v: %+v", c.err, s)
 		}
-		if s.State == contract.StateFailed && *s.Retry != want.retry {
-			t.Errorf("%s: retry %v", code, *s.Retry)
+		if s.State == contract.StateFailed && *s.Retry != c.retry {
+			t.Errorf("%+v: retry %v", c.err, *s.Retry)
 		}
 		if st := connect(t, w, contract.ActionPoll); st.State != contract.StateFailed {
-			t.Errorf("%s: poll afterwards %+v", code, st)
+			t.Errorf("%+v: poll afterwards %+v", c.err, st)
+		}
+		// Nothing stays open behind a request that failed.
+		if n := w.fake.Stats().Disconnects; n < 1 {
+			t.Errorf("%+v: the login connection was left open", c.err)
+		}
+	}
+	// A 400 is not presented as a refused name: the name is one known
+	// cause, the number the other, and the sentence says that WhatsApp
+	// named neither.
+	w := unlinked(t)
+	w.fake.Set(func(f *linktest.Fake) {
+		f.PairErr = &link.Error{Code: link.ErrRefused, Status: 400, Detail: "bad-request"}
+	})
+	connect(t, w, contract.ActionStart)
+	s := askCode(t, w, "+49 170 1234567")
+	for _, must := range []string{"did not say why", "phone number", "Chrome (Linux)", "Nothing was linked"} {
+		if !strings.Contains(s.Reason.EN, must) {
+			t.Errorf("the sentence for a 400 does not say %q: %s", must, s.Reason.EN)
+		}
+	}
+	if strings.Contains(s.Reason.EN, "refused the name") || !strings.Contains(s.Reason.DE, "nicht gesagt, warum") {
+		t.Errorf("the sentence for a 400: %+v", s.Reason)
+	}
+}
+
+// Every failed step carries a code the server can log: a word of
+// lowercase letters, digits and "_", as the server takes it.
+func TestEveryFailedStepHasACodeForTheServersLog(t *testing.T) {
+	word := regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+	check := func(what string, s contract.Step, want string) {
+		t.Helper()
+		if s.State != contract.StateFailed || !word.MatchString(s.ReasonCode) || s.ReasonCode != want {
+			t.Errorf("%s: reason code %q, want %q (%+v)", what, s.ReasonCode, want, s)
+		}
+	}
+	w := unlinked(t)
+	connect(t, w, contract.ActionStart)
+	check("poll with no code", connect(t, w, contract.ActionPoll), "code_expired")
+	check("cancel", connect(t, w, contract.ActionCancel), "cancelled")
+
+	askCode(t, w, "+49 170 1234567")
+	w.fake.Emit(link.EvPasskeyRequired{})
+	check("passkey", connect(t, w, contract.ActionPoll), "passkey_required")
+
+	askCode(t, w, "+49 170 1234567")
+	w.fake.Emit(link.EvPairFailed{Detail: "failed to verify device identity"})
+	check("failed after the code", connect(t, w, contract.ActionPoll), "pairing_not_completed")
+
+	askCode(t, w, "+49 170 1234567")
+	w.fake.Emit(link.EvPairFailed{Detail: "failed to parse passkey notification", Passkey: true})
+	check("passkey step failed", connect(t, w, contract.ActionPoll), "passkey_failed")
+
+	askCode(t, w, "+49 170 1234567")
+	w.fake.Emit(link.EvStopped{Reason: link.Outdated})
+	check("outdated", connect(t, w, contract.ActionPoll), "link_outdated")
+	check("start when outdated", connect(t, w, contract.ActionStart), "link_outdated")
+}
+
+func TestTheNumberIsShownBackBeforeACodeIsAskedFor(t *testing.T) {
+	w := unlinked(t)
+	connect(t, w, contract.ActionStart)
+
+	// A number with the 0 left in after the country code: shown back in
+	// its international form, with what was changed, and nothing asked of
+	// WhatsApp.
+	s := connect(t, w, contract.ActionSubmit, "+49 0171 2345678")
+	if !shownBack(s) || s.Fields[0].Required || s.Fields[0].Type != "phone" {
+		t.Fatalf("after the number: %+v", s)
+	}
+	for _, must := range []string{"+49 171 2345678", "exactly this number", "after the country code +49", "left it out", "If it is wrong"} {
+		if !strings.Contains(s.Text.EN, must) {
+			t.Errorf("the number shown back does not say %q: %s", must, s.Text.EN)
+		}
+	}
+	for _, must := range []string{"+49 171 2345678", "genau für diese Nummer", "weggelassen", "Stimmt sie nicht"} {
+		if !strings.Contains(s.Text.DE, must) {
+			t.Errorf("the number shown back does not say %q in German: %s", must, s.Text.DE)
+		}
+	}
+	if !strings.Contains(s.Title.EN, "+49 171 2345678") || !strings.Contains(s.Title.DE, "+49 171 2345678") {
+		t.Errorf("title: %+v", s.Title)
+	}
+	if strings.Contains(s.Text.EN, "0171") {
+		t.Errorf("the number is shown as it was typed: %s", s.Text.EN)
+	}
+	if len(w.fake.Stats().PairCalls) != 0 || w.fake.Stats().Connects != 0 || w.st.Meta(metaNoticeAt) != "" {
+		t.Fatal("WhatsApp was contacted before the person said yes to the number")
+	}
+
+	// The way back: another number in the field is shown back in turn.
+	s = submit(t, w, map[string]string{"correction": "0049 172 7654321"})
+	if !shownBack(s) || !strings.Contains(s.Text.EN, "+49 172 7654321") || strings.Contains(s.Text.EN, "171 2345678") || strings.Contains(s.Text.EN, "left it out") {
+		t.Fatalf("after a correction: %+v", s)
+	}
+	if len(w.fake.Stats().PairCalls) != 0 {
+		t.Fatal("a correction asked WhatsApp for a code")
+	}
+	// A correction that is no number leads back to the field for it, with
+	// how to write it.
+	s = submit(t, w, map[string]string{"correction": "0172 7654321"})
+	if s.State != contract.StateInput || s.Fields[0].Name != "phone" || !strings.HasPrefix(s.Text.EN, "The number needs its country code") || len(w.fake.Stats().PairCalls) != 0 {
+		t.Fatalf("after a correction without country code: %+v", s)
+	}
+	// A yes with nothing shown back (the container restarted in between)
+	// asks for the number again and for no code.
+	s = submit(t, w, map[string]string{})
+	if s.State != contract.StateInput || s.Fields[0].Name != "phone" || !strings.HasPrefix(s.Text.EN, "I no longer have the number") || len(w.fake.Stats().PairCalls) != 0 {
+		t.Fatalf("a yes to nothing: %+v", s)
+	}
+
+	// Going on with the field empty is the yes: the code is asked for the
+	// number that was shown, in the form WhatsApp takes.
+	s = connect(t, w, contract.ActionSubmit, "49 0172 7654321")
+	if !shownBack(s) || !strings.Contains(s.Text.EN, "+49 172 7654321") || !strings.Contains(s.Text.EN, "without + in front") || !strings.Contains(s.Text.EN, "left it out") {
+		t.Fatalf("a number without plus: %+v", s)
+	}
+	s = submit(t, w, map[string]string{})
+	if s.State != contract.StateShow || len(w.fake.Stats().PairCalls) != 1 || w.fake.Stats().PairCalls[0] != "491727654321|Chrome (Linux)|false" {
+		t.Fatalf("after the yes: %+v %v", s, w.fake.Stats().PairCalls)
+	}
+	if w.st.Meta(metaNoticeAt) == "" {
+		t.Error("when the notice was accepted is not kept")
+	}
+
+	// A client that keeps what was typed in the field sends the corrected
+	// number again with the yes: the same number twice is a yes.
+	w = unlinked(t)
+	connect(t, w, contract.ActionStart)
+	connect(t, w, contract.ActionSubmit, "+49 171 2345678")
+	submit(t, w, map[string]string{"correction": "+49 172 7654321"})
+	s = submit(t, w, map[string]string{"correction": "+49 172 7654321"})
+	if s.State != contract.StateShow || len(w.fake.Stats().PairCalls) != 1 || !strings.HasPrefix(w.fake.Stats().PairCalls[0], "491727654321|") {
+		t.Fatalf("the corrected number confirmed by sending it again: %+v %v", s, w.fake.Stats().PairCalls)
+	}
+
+	// A number in no range in use is not refused, but said.
+	w = unlinked(t)
+	connect(t, w, contract.ActionStart)
+	if s = connect(t, w, contract.ActionSubmit, "+49 171 23456"); !shownBack(s) || !strings.Contains(s.Text.EN, "Careful") || !strings.Contains(s.Text.DE, "Achtung") {
+		t.Fatalf("an unusual number: %+v", s)
+	}
+	// A new start forgets a number that was waiting for its yes.
+	connect(t, w, contract.ActionStart)
+	if s = submit(t, w, map[string]string{}); s.State != contract.StateInput || s.Fields[0].Name != "phone" || len(w.fake.Stats().PairCalls) != 0 {
+		t.Fatalf("a yes after a new start: %+v", s)
+	}
+}
+
+func TestTheCodeScreenSaysThatOnlyOneCodeWorks(t *testing.T) {
+	w := unlinked(t)
+	connect(t, w, contract.ActionStart)
+	s := askCode(t, w, "+49 170 1234567")
+	for _, must := range []string{"only ever one code", "at most 2 minutes 40 seconds", "stay on this screen", "leave this screen", "ask for a new code", "stops working at once", "only the new one"} {
+		if !strings.Contains(s.Text.EN, must) {
+			t.Errorf("the code screen does not say %q: %s", must, s.Text.EN)
+		}
+	}
+	for _, must := range []string{"immer nur ein Code", "höchstens 2 Minuten 40 Sekunden", "auf dieser Seite bleibst", "neuen Code anforderst", "sofort nicht mehr", "nur noch den neuen"} {
+		if !strings.Contains(s.Text.DE, must) {
+			t.Errorf("the code screen does not say %q in German: %s", must, s.Text.DE)
+		}
+	}
+	// The time said is the time a code has.
+	for d, want := range map[time.Duration]string{160 * time.Second: "2 minutes 40 seconds", 60 * time.Second: "1 minute", 45 * time.Second: "45 seconds", 61 * time.Second: "1 minute 1 second"} {
+		if got := spell(d).EN; got != want {
+			t.Errorf("spell(%s) = %q, want %q", d, got, want)
+		}
+	}
+	if got := spell(160 * time.Second).DE; got != "2 Minuten 40 Sekunden" {
+		t.Errorf("German: %q", got)
+	}
+	// A code whose connection WhatsApp closed is not shown as good for the
+	// time it would have had.
+	w.clock.add(30 * time.Second)
+	w.fake.Emit(link.EvPairingClosed{})
+	if st := connect(t, w, contract.ActionPoll); st.State != contract.StateShow || st.ExpiresAt != contract.Time(w.clock.now()) {
+		t.Fatalf("after WhatsApp closed the connection: %+v", st)
+	}
+}
+
+// ------------------------------------------------------------ pairing log
+
+// logBook collects what the skill writes to its log.
+type logBook struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (b *logBook) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lines = append(b.lines, strings.Split(strings.TrimRight(string(p), "\n"), "\n")...)
+	return len(p), nil
+}
+
+func (b *logBook) all() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.lines...)
+}
+
+// has reports whether a line with all of these parts was written.
+func (b *logBook) has(parts ...string) bool {
+	for _, line := range b.all() {
+		found := true
+		for _, part := range parts {
+			if !strings.Contains(line+" ", part+" ") {
+				found = false
+			}
+		}
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+func readLog(t *testing.T) *logBook {
+	t.Helper()
+	book := &logBook{}
+	flags, out := log.Flags(), log.Writer()
+	log.SetFlags(0)
+	log.SetOutput(book)
+	t.Cleanup(func() { log.SetFlags(flags); log.SetOutput(out) })
+	return book
+}
+
+func TestPairingLogSaysWhatHappenedAndNothingPersonal(t *testing.T) {
+	book := readLog(t)
+	must := func(parts ...string) {
+		t.Helper()
+		if !book.has(parts...) {
+			t.Errorf("no log line with %v in:\n%s", parts, strings.Join(book.all(), "\n"))
+		}
+	}
+	const (
+		typed  = "+49 0171 2345678"
+		digits = "491712345678"
+		codeA  = "K7QX-M2ZP"
+		codeB  = "R4TW-9HLC"
+	)
+
+	// An attempt that ends well.
+	w := unlinked(t)
+	w.fake.Set(func(f *linktest.Fake) { f.Codes = []string{codeA, codeB} })
+	connect(t, w, contract.ActionStart)
+	must("event=link_started", "attempt=attempt-1", "state=number_asked")
+	connect(t, w, contract.ActionSubmit, "0171 2345678")
+	must("event=number_checked", "result=refused", "why=no_country_code")
+	connect(t, w, contract.ActionSubmit, typed)
+	must("event=number_checked", "result=trunk_prefix_dropped", "plus=true")
+	if book.has("event=code_requested") {
+		t.Fatal("a code was asked for before the yes")
+	}
+	submit(t, w, map[string]string{})
+	must("event=number_confirmed", "attempt=attempt-1")
+	must("event=code_requested", "login=1", "connection=new", "trigger=submit")
+	must("event=code_issued", "login=1", "valid_s=160")
+	w.fake.Emit(link.EvPairCodeEntered{Stage: "primary_hello"})
+	must("event=code_entry_arrived", "login=1", "stage=primary_hello")
+	w.fake.Emit(link.EvLoginSignal{Kind: "stream_error", Code: "515"})
+	must("event=whatsapp_signal", "login=1", "kind=stream_error", "code=515")
+	w.fake.Set(func(f *linktest.Fake) { f.IsLinked, f.IsConnected = true, true })
+	w.fake.Emit(link.EvPaired{Account: "+" + digits})
+	must("event=pairing_completed", "login=1")
+	must("event=connection_closed", "login=1", "by=completion")
+
+	// A second code replaces the first; then the person gives up.
+	w = unlinked(t)
+	w.fake.Set(func(f *linktest.Fake) { f.Codes = []string{codeA, codeB} })
+	connect(t, w, contract.ActionStart)
+	askCode(t, w, typed)
+	askCode(t, w, "+49 172 7654321")
+	must("event=connection_closed", "login=1", "by=new_submit")
+	must("event=code_requested", "login=2", "connection=new")
+	w.fake.Emit(link.EvPairCodeRefresh{})
+	waitFor(t, func() bool { return book.has("event=code_refresh_asked", "login=2", "manual=false") })
+	waitFor(t, func() bool { return book.has("event=code_requested", "login=2", "connection=same", "trigger=phone") })
+	connect(t, w, contract.ActionCancel)
+	must("event=cancel_received", "current=true", "code_shown=true")
+	must("event=connection_closed", "login=2", "by=cancel")
+
+	// A code that runs out, one whose connection WhatsApp closes, and a
+	// container that stops.
+	w = unlinked(t)
+	connect(t, w, contract.ActionStart)
+	askCode(t, w, typed)
+	w.after(161 * time.Second)
+	waitFor(t, func() bool { return book.has("event=connection_closed", "login=1", "by=expiry") })
+	connect(t, w, contract.ActionRefresh)
+	must("event=code_requested", "login=2", "connection=new", "trigger=refresh")
+	w.fake.Emit(link.EvPairingClosed{})
+	must("event=connection_closed", "login=2", "by=whatsapp")
+	connect(t, w, contract.ActionRefresh)
+	w.s.Close()
+	must("event=connection_closed", "login=3", "by=shutdown")
+
+	// The passkey step, and a link that fails after the code.
+	w = unlinked(t)
+	connect(t, w, contract.ActionStart)
+	askCode(t, w, typed)
+	w.fake.Emit(link.EvPasskeyRequired{})
+	must("event=passkey_requested", "login=1")
+	must("event=pairing_failed", "login=1", "reason=passkey_required")
+	askCode(t, w, typed)
+	w.fake.Emit(link.EvPairFailed{Detail: "pairing " + digits + "@s.whatsapp.net failed: bad signature"})
+	must("event=pairing_failed", "login=2", "reason=pairing_not_completed", "detail=pairing_#_s.whatsapp.net_failed__bad_signature")
+
+	// What WhatsApp refuses, with its status and its word.
+	for status, c := range map[int]struct{ code, text, reason string }{
+		400: {link.ErrRefused, "bad-request", "whatsapp_refused_400"},
+		429: {link.ErrRateLimited, "rate-overlimit", "too_many_codes"},
+		503: {link.ErrRefused, "service-unavailable", "whatsapp_refused_503"},
+	} {
+		w = unlinked(t)
+		w.fake.Set(func(f *linktest.Fake) { f.PairErr = &link.Error{Code: c.code, Status: status, Detail: c.text} })
+		connect(t, w, contract.ActionStart)
+		askCode(t, w, typed)
+		must("event=whatsapp_refused", "login=1", "status="+strconv.Itoa(status), "text="+c.text)
+		must("event=pairing_failed", "login=1", "reason="+c.reason)
+		must("event=connection_closed", "login=1", "by=request_failed")
+	}
+	// A network that hangs.
+	w = unlinked(t)
+	w.cfg.PairWait = 200 * time.Millisecond
+	w.st.Close()
+	w.open()
+	w.fake.Set(func(f *linktest.Fake) { f.IsLinked = false; f.PairHangs = true })
+	connect(t, w, contract.ActionStart)
+	askCode(t, w, typed)
+	must("event=pairing_failed", "reason=no_code_in_time")
+
+	// No line holds the number, in any form it was typed or sent in, or a
+	// code; every line is words of the skill's and nothing else.
+	shape := regexp.MustCompile(`^pairing event=[a-z_]+ attempt=[A-Za-z0-9_.#-]+( [a-z_]+=[A-Za-z0-9_.#-]+)*$`)
+	lines := book.all()
+	if len(lines) < 40 {
+		t.Fatalf("only %d lines were written", len(lines))
+	}
+	for _, line := range lines {
+		for _, secret := range []string{digits, "1712345678", "2345678", "1727654321", "7654321", codeA, codeB, "K7QX", "M2ZP", "R4TW", "9HLC", "Anna"} {
+			if strings.Contains(line, secret) {
+				t.Errorf("the log holds %q: %s", secret, line)
+			}
+		}
+		if strings.HasPrefix(line, "pairing ") && !shape.MatchString(line) {
+			t.Errorf("not a line of the pairing log: %s", line)
+		}
+		if regexp.MustCompile(`[0-9]{5,}`).MatchString(line) {
+			t.Errorf("a run of digits long enough for a phone number: %s", line)
 		}
 	}
 }

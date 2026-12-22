@@ -6,6 +6,7 @@ package link
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -133,11 +134,25 @@ type (
 	EvPairCodeRefresh struct{ Manual bool }
 	// EvPasskeyRequired says WhatsApp wants a passkey to finish linking.
 	EvPasskeyRequired struct{}
+	// EvPairCodeEntered says the code the person typed on the phone
+	// reached the login connection.  Stage is WhatsApp's word for the
+	// step of the exchange.  It says nothing yet about whether linking
+	// will complete.
+	EvPairCodeEntered struct{ Stage string }
 	// EvPairFailed says linking failed after the code was accepted.
-	EvPairFailed struct{ Detail string }
+	// Passkey is true when it failed in the passkey step.  Detail is for
+	// the log and holds nothing personal.
+	EvPairFailed struct {
+		Detail  string
+		Passkey bool
+	}
 	// EvPairingClosed says WhatsApp closed the login connection before the
 	// code was used.
 	EvPairingClosed struct{}
+	// EvLoginSignal says WhatsApp sent something on the login connection
+	// that ends or refuses it: Kind is "stream_error" or "failure", Code
+	// WhatsApp's own code for it.  It is for the log only.
+	EvLoginSignal struct{ Kind, Code string }
 	// EvStopped says the link stopped and must not be retried.
 	EvStopped struct {
 		Reason StopReason
@@ -159,10 +174,14 @@ type Sent struct {
 	Time time.Time
 }
 
-// Error is a failure of the link with a stable code.
+// Error is a failure of the link with a stable code.  Detail is for the
+// log: it never holds a phone number, a pairing code or a name.
 type Error struct {
 	Code   string
 	Detail string
+	// Status is the status WhatsApp answered a request with (400, 429,
+	// …), where it answered with one.
+	Status int
 }
 
 func (e *Error) Error() string { return "whatsapp: " + e.Code + ": " + e.Detail }
@@ -175,12 +194,28 @@ const (
 	ErrUnknownDelivery  = "unknown_delivery" // sent, no answer: may or may not have arrived
 	ErrRefused          = "refused"          // WhatsApp answered with another error
 	ErrPhoneInvalid     = "phone_invalid"
-	ErrNameRejected     = "device_name_rejected"
 	ErrPairingUnready   = "pairing_unready"
+	ErrNoLoginOffer     = "no_login_offer"    // the login connection opened but WhatsApp offered no login
+	ErrNoAnswer         = "no_answer"         // a request was sent and not answered in time
+	ErrConnectionLost   = "connection_lost"   // the connection dropped while a request was open
+	ErrUnexpectedAnswer = "unexpected_answer" // WhatsApp answered in a form the library does not know
 	ErrNotLinked        = "not_linked"
 	ErrRevokeTooLate    = "revoke_too_late"
 	ErrGroupUnreachable = "group_unreachable"
 )
+
+// Scrub makes a text of the library fit for the log: every run of five or
+// more digits is replaced, so that no phone number survives in it, and it
+// is cut to a length a log line can take.
+func Scrub(text string) string {
+	cut := []rune(longDigits.ReplaceAllString(text, "#"))
+	if len(cut) > 120 {
+		cut = cut[:120]
+	}
+	return string(cut)
+}
+
+var longDigits = regexp.MustCompile(`[0-9]{5,}`)
 
 // GroupFacts is what the link knows about a group.
 type GroupFacts struct {

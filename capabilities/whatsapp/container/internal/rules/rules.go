@@ -310,6 +310,9 @@ func SendFailure(err *link.Error) (f *contract.Failure, maybeSent bool) {
 
 // Pairing is the state of one attempt to link by pairing code.
 type Pairing struct {
+	// Login numbers the login connection the code belongs to, for the
+	// log: every new connection gets the next number.
+	Login int
 	Phone string
 	Code  string
 	// OpenedAt is when the login connection was opened.  WhatsApp closes
@@ -327,6 +330,12 @@ type Pairing struct {
 // NewPairing starts an attempt on a login connection opened at openedAt.
 func NewPairing(phone, code string, openedAt time.Time, ttl time.Duration) *Pairing {
 	return &Pairing{Phone: phone, Code: code, OpenedAt: openedAt, ExpiresAt: openedAt.Add(ttl)}
+}
+
+// Open reports whether the login connection of the attempt is, as far as
+// the skill knows, still open: neither WhatsApp nor the skill closed it.
+func (p *Pairing) Open() bool {
+	return p != nil && !p.Closed && !p.HungUp
 }
 
 // Expired reports whether the code can no longer be used.
@@ -352,29 +361,6 @@ func (p *Pairing) NextCode(phone string, now time.Time) string {
 		return PairStart
 	}
 	return PairReuse
-}
-
-// NormalizePhone turns what a person typed into the digits of an
-// international number.
-func NormalizePhone(phone string) (string, *contract.Failure) {
-	var digits strings.Builder
-	trimmed := strings.TrimSpace(phone)
-	for _, r := range trimmed {
-		if r >= '0' && r <= '9' {
-			digits.WriteRune(r)
-		}
-	}
-	d := digits.String()
-	if strings.HasPrefix(trimmed, "00") {
-		d = strings.TrimPrefix(d, "00")
-	}
-	switch {
-	case len(d) < 7 || len(d) > 15:
-		return "", contract.Fail("phone_invalid", "That is not a phone number. Enter it with the country code, for example +49 170 1234567.")
-	case strings.HasPrefix(d, "0"):
-		return "", contract.Fail("phone_invalid", "The phone number needs its country code, for example +49 170 1234567 instead of 0170 1234567.")
-	}
-	return d, nil
 }
 
 // ---------------------------------------------------------------- state

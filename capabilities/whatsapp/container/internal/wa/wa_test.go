@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/build"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,11 +14,13 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 
 	"selu-agent-whatsapp/internal/link"
@@ -184,20 +187,200 @@ func TestLogoutReasons(t *testing.T) {
 }
 
 func TestPairErrors(t *testing.T) {
-	cases := map[string]error{
-		link.ErrPhoneInvalid: whatsmeow.ErrPhoneNumberIsNotInternational,
-		link.ErrNameRejected: whatsmeow.ErrIQBadRequest,
-		link.ErrRateLimited:  whatsmeow.ErrIQRateOverLimit,
-		link.ErrNotConnected: whatsmeow.ErrIQTimedOut,
+	const number = "491712345678"
+	request := &waBinary.Node{Tag: "iq", Attrs: waBinary.Attrs{"type": "error"}, Content: []waBinary.Node{{
+		Tag: "link_code_companion_reg", Attrs: waBinary.Attrs{"jid": types.NewJID(number, types.DefaultUserServer)},
+	}}}
+	cases := []struct {
+		in     error
+		code   string
+		status int
+		detail string
+	}{
+		{whatsmeow.ErrPhoneNumberIsNotInternational, link.ErrPhoneInvalid, 0, ""},
+		{whatsmeow.ErrPhoneNumberTooShort, link.ErrPhoneInvalid, 0, ""},
+		// A refusal is passed on with WhatsApp's status and word, and as
+		// nothing more specific: a 400 does not say what was refused.
+		{whatsmeow.ErrIQBadRequest, link.ErrRefused, 400, "bad-request"},
+		{whatsmeow.ErrIQForbidden, link.ErrRefused, 403, "forbidden"},
+		{whatsmeow.ErrIQNotAcceptable, link.ErrRefused, 406, "not-acceptable"},
+		{whatsmeow.ErrIQServiceUnavailable, link.ErrRefused, 503, "service-unavailable"},
+		{fmt.Errorf("wrapped: %w", whatsmeow.ErrIQBadRequest), link.ErrRefused, 400, "bad-request"},
+		{&whatsmeow.IQError{RawNode: request}, link.ErrRefused, 0, ""},
+		{whatsmeow.ErrIQRateOverLimit, link.ErrRateLimited, 429, "rate-overlimit"},
+		{whatsmeow.ErrIQTimedOut, link.ErrNoAnswer, 0, ""},
+		{context.DeadlineExceeded, link.ErrNoAnswer, 0, ""},
+		{whatsmeow.ErrIQDisconnected, link.ErrConnectionLost, 0, ""},
+		{&whatsmeow.DisconnectedError{Action: "info query", Node: request}, link.ErrConnectionLost, 0, ""},
+		{whatsmeow.ErrNotConnected, link.ErrConnectionLost, 0, ""},
+		{&whatsmeow.ElementMissingError{Tag: "link_code_pairing_ref", In: "code link registration response"}, link.ErrUnexpectedAnswer, 0, "missing link_code_pairing_ref"},
+		{fmt.Errorf("unexpected type in answer for %s", number), link.ErrUnexpectedAnswer, 0, "unexpected type in answer for #"},
 	}
-	for want, in := range cases {
+	for _, c := range cases {
 		var le *link.Error
-		if !errors.As(pairError(in), &le) || le.Code != want {
-			t.Errorf("%v became %v, want %s", in, pairError(in), want)
+		if !errors.As(pairError(c.in), &le) || le.Code != c.code || le.Status != c.status {
+			t.Errorf("%v became %v, want %s with status %d", c.in, pairError(c.in), c.code, c.status)
+			continue
+		}
+		if c.detail != "" && le.Detail != c.detail {
+			t.Errorf("%v: detail %q, want %q", c.in, le.Detail, c.detail)
+		}
+		// The library's text of an error can quote the request, which
+		// holds the number.  None of it is kept.
+		if strings.Contains(le.Detail, number) || strings.Contains(le.Error(), number) {
+			t.Errorf("%v: the number is in what is kept: %v", c.in, le)
 		}
 	}
 	if pairError(nil) != nil {
 		t.Error("no error became an error")
+	}
+}
+
+// lines collects what the filtered log lets through.
+type lines struct{ got []string }
+
+func (l *lines) add(level, msg string, args ...any) {
+	l.got = append(l.got, level+" "+fmt.Sprintf(msg, args...))
+}
+func (l *lines) Warnf(msg string, args ...any)  { l.add("WARN", msg, args...) }
+func (l *lines) Errorf(msg string, args ...any) { l.add("ERROR", msg, args...) }
+func (l *lines) Infof(msg string, args ...any)  { l.add("INFO", msg, args...) }
+func (l *lines) Debugf(msg string, args ...any) { l.add("DEBUG", msg, args...) }
+func (l *lines) Sub(string) waLog.Logger        { return l }
+
+func TestLibraryLogIsFiltered(t *testing.T) {
+	out := &lines{}
+	log := &filteredLog{out: out, watch: &loginWatch{}}
+	// What tells about the connection is written.
+	log.Infof("Got 515 code, reconnecting...")
+	log.Infof("Got %s connect failure, sending LoggedOut event and deleting session", "401: logged out from another device")
+	log.Infof("Successfully authenticated")
+	log.Warnf("Received stream end frame")
+	log.Errorf("Failed to handle code pair notification: %s", "pairing ref mismatch in code pair notification")
+	// What names the account is not, or is written without it.
+	log.Infof("Successfully paired %s", me)
+	log.Infof("Updated LID to %s", meLID)
+	log.Infof("Got prekey count from server: %s", "<notification from='"+me.String()+"'/>")
+	log.Infof("A line a later version of the library adds about %s", me)
+	log.Debugf("%s", "<message from='"+anna.String()+"'>hello</message>")
+	log.Sub("Recv").Debugf("%s", &waBinary.Node{Tag: "message", Attrs: waBinary.Attrs{"from": anna}})
+	want := []string{
+		"INFO Got 515 code, reconnecting...",
+		"INFO Got 401: logged out from another device connect failure, sending LoggedOut event and deleting session",
+		"INFO Successfully authenticated",
+		"WARN Received stream end frame",
+		"ERROR Failed to handle code pair notification: pairing ref mismatch in code pair notification",
+		"INFO Successfully paired",
+	}
+	if strings.Join(out.got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("written:\n%s\nwant:\n%s", strings.Join(out.got, "\n"), strings.Join(want, "\n"))
+	}
+	for _, line := range out.got {
+		if strings.Contains(line, me.User) || strings.Contains(line, meLID.User) || strings.Contains(line, anna.User) {
+			t.Errorf("an account is named: %s", line)
+		}
+	}
+}
+
+// The library handles the code the person typed on the phone without
+// telling anyone.  What it hands to its debug log of received nodes is the
+// only place to see it arrive; the skill reads the kind of node there and
+// writes none of it.
+func TestLoginWatchSeesTheCodeEntryArrive(t *testing.T) {
+	var seen []any
+	watch := &loginWatch{seen: func(ev any) { seen = append(seen, ev) }}
+	out := &lines{}
+	recv := (&filteredLog{out: out, watch: watch}).Sub("Recv")
+	entry := &waBinary.Node{Tag: "notification", Attrs: waBinary.Attrs{"from": types.ServerJID, "type": "link_code_companion_reg"}, Content: []waBinary.Node{{
+		Tag: "link_code_companion_reg", Attrs: waBinary.Attrs{"stage": "primary_hello"}, Content: []waBinary.Node{
+			{Tag: "link_code_pairing_ref", Content: []byte("ref")},
+			{Tag: "primary_identity_pub", Content: []byte("key")},
+		},
+	}}}
+	// A linked connection is never listened in on.
+	recv.Debugf("%s", entry)
+	if len(seen) != 0 {
+		t.Fatalf("a linked connection was listened in on: %v", seen)
+	}
+	watch.on.Store(true)
+	recv.Debugf("%s", entry)
+	recv.Debugf("%s", &waBinary.Node{Tag: "notification", Content: []waBinary.Node{{Tag: "link_code_companion_reg", Attrs: waBinary.Attrs{"stage": "refresh_code"}}}})
+	recv.Debugf("%s", &waBinary.Node{Tag: "stream:error", Attrs: waBinary.Attrs{"code": "515"}})
+	recv.Debugf("%s", &waBinary.Node{Tag: "stream:error", Content: []waBinary.Node{{Tag: "conflict", Attrs: waBinary.Attrs{"type": "replaced"}}}})
+	recv.Debugf("%s", &waBinary.Node{Tag: "failure", Attrs: waBinary.Attrs{"reason": "405"}})
+	recv.Debugf("%s", &waBinary.Node{Tag: "iq", Attrs: waBinary.Attrs{"from": types.ServerJID}, Content: []waBinary.Node{{Tag: "pair-device"}}})
+	recv.Debugf("%s", &waBinary.Node{Tag: "notification", Attrs: waBinary.Attrs{"type": "encrypt"}})
+	want := []any{
+		link.EvPairCodeEntered{Stage: "primary_hello"},
+		link.EvLoginSignal{Kind: "stream_error", Code: "515"},
+		link.EvLoginSignal{Kind: "stream_error", Code: "conflict"},
+		link.EvLoginSignal{Kind: "failure", Code: "405"},
+	}
+	if fmt.Sprint(seen) != fmt.Sprint(want) {
+		t.Errorf("seen %v, want %v", seen, want)
+	}
+	if len(out.got) != 0 {
+		t.Errorf("a received node was written: %v", out.got)
+	}
+}
+
+// The filter and the watch lean on how this version of the library logs.
+// When the pin moves, this says what changed: an info line the filter
+// does not know (decide whether it may be written), or the hand-over of
+// received nodes to the debug log gone (the code entry would no longer be
+// seen).
+func TestLibraryLogsAsTheFilterExpects(t *testing.T) {
+	pkg, err := build.Import("go.mau.fi/whatsmeow", ".", build.FindOnly)
+	if err != nil || pkg.Dir == "" {
+		t.Fatalf("the library's source was not found: %v", err)
+	}
+	info := regexp.MustCompile(`\.Infof\("((?:[^"\\]|\\.)*)"`)
+	read, formats := 0, 0
+	var client, pairCode string
+	err = filepath.WalkDir(pkg.Dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") || strings.Contains(path, "util/log") {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		read++
+		switch filepath.Base(path) {
+		case "client.go":
+			client = string(raw)
+		case "pair-code.go":
+			pairCode = string(raw)
+		}
+		for _, m := range info.FindAllStringSubmatch(string(raw), -1) {
+			formats++
+			if _, known := infoLines[m[1]]; !known && m[1] != pairedLine {
+				t.Errorf("%s: an info line the filter does not know: %q", filepath.Base(path), m[1])
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read < 30 || formats < 10 {
+		t.Fatalf("read %d files and %d info lines of the library", read, formats)
+	}
+	for format := range infoLines {
+		if strings.Contains(format, "paired") || strings.Contains(format, "LID") {
+			if infoLines[format] {
+				t.Errorf("an info line that names the account is written: %q", format)
+			}
+		}
+	}
+	if !strings.Contains(client, `cli.recvLog.Debugf("%s", node)`) || !strings.Contains(client, `log.Sub("Recv")`) {
+		t.Error("the library no longer hands received nodes to its Recv debug log: the code entry is not seen any more")
+	}
+	if !strings.Contains(pairCode, `"link_code_companion_reg"`) || !strings.Contains(pairCode, `"refresh_code"`) {
+		t.Error("the library reads the code entry from another node than the watch looks for")
 	}
 }
 

@@ -65,12 +65,64 @@ If the device name changes, change it in the notice in `i18n/*.yaml` too; a test
 |---|---|
 | **Store** | `store.enabled`: a volume per person at `/store`. The key comes with every call in `context_json.store.key`, never at start and never in the environment, so the database is opened by the first call that brings it. It is SQLite encrypted with a key derived from that key. |
 | **Container** | `sharing.mode: person`: chat, the Selu's own looks and the three listener streams reach one process, which holds the one connection WhatsApp allows. A call with another person's key is refused. |
-| **Linking** | `connect.tool: link_account`, which the model never sees. `start` shows the notice and the field for the phone number (or is done at once if the link is still there); `submit` asks WhatsApp for a pairing code; `poll` never contacts WhatsApp and answers the same step while nothing changed; `refresh` gets another code; `cancel` gives up a link that is not made; `disconnect` removes the linked device at WhatsApp before the server wipes the store. A code that ran out closes its login connection by itself, and the attempt is forgotten after 20 minutes. |
+| **Linking** | `connect.tool: link_account`, which the model never sees. `start` shows the notice and the field for the phone number (or is done at once if the link is still there). `submit` of the number checks it and shows it back in its international form (`+49 171 2345678`), with what was changed in it; WhatsApp is not contacted. The server has no step that only asks yes or no, so the number shown back is an `input` step with one field that is not required: `submit` with it empty is the yes and asks WhatsApp for a pairing code, a number typed into it is shown back in turn. `poll` never contacts WhatsApp and answers the same step while nothing changed; `refresh` gets another code; `cancel` gives up a link that is not made; `disconnect` removes the linked device at WhatsApp before the server wipes the store. A code that ran out closes its login connection by itself, and the attempt is forgotten after 20 minutes. A step that failed carries `reason_code`, the stable word for why, for the server's log. |
 | **Link gone** | Every tool and every listener stream answers with the reserved key `needs_connecting` (reason, a sentence in English and German, and `until` while a temporary ban runs). The server then stops calling and shows one card. |
 | **Asking** | Both send tools declare `draft` (the text can be changed, what it answers is shown) and `recipient` (`chat_id`, `chat_name`). Direct chats can earn "just do it" per contact. The group tool is `destructive`, rules out every recipient (`never: ["*"]`) and says `recipient.never: true` in each result. `delete_sent_message` declares `recipient` too, with the message as key and `never: ["*"]`: it asks every time, earns nothing, and an allowance for sending to a contact does not reach it (allowances are kept per tool and key). |
 | **Listeners** | Three, one per kind, because a listener emits one kind. They share the person's container and count once against the Selu's ceiling. |
 
 Since the server asks for every tool that declares `recipient` whatever is set (independence level, a policy of Allow by the person or the administrator), none of the three can be switched to run unasked; the policy screen offers only "Ask me first" and "Block" for them. An Undo the person taps is not a model's call: the server runs the tool the send result named without a policy check.
+
+## Linking, and reading the log when it fails
+
+**The number.** It needs its country code. A plus sign or `00` in front, spaces, dashes, dots, slashes and brackets are fine. Which digits are a country's own prefix and how long its numbers are comes from the tables of libphonenumber ([nyaruka/phonenumbers](https://github.com/nyaruka/phonenumbers)), for every country.
+
+| Typed | What happens |
+|---|---|
+| `+49 0171 2345678`, `+49 (0)171 2345678`, `0049 0171 …` | The 0 that is only dialled inside the country is dropped; the number shown back says so. The same for other countries' prefixes (`8` in Russia, `06` in Hungary). Italy's 0 stays: it is part of the number. |
+| `0171 2345678` | Refused: no country code. The sentence says how to write it. |
+| `171 2345678` | Refused: no country code can be told. |
+| `49 171 2345678` | Taken if the first digits are a country code and the rest is a number in use there; the number shown back says which country code was assumed. |
+| Too short or too long for its country, an unknown country code, letters | Refused, each with its sentence. |
+| A length the country has, in no range in use there (`+49 171 23456`) | Shown back with a warning, not refused: the tables can be behind a country's newest ranges. |
+
+Not caught: a number that exists but is not the person's (a wrong digit that gives another valid number); that is what showing it back is for. WhatsApp's own forms of a few countries' numbers are not known to the skill either: an Argentine mobile number is linked with the `9` after `+54`, a Mexican one without the old `1` after `+52` (which is refused as too long), and some Brazilian accounts are registered without the ninth digit.
+
+**One code at a time.** Every request for a code makes the code before it useless, and so does leaving the screen or cancelling (the server then says `cancel`, and the skill closes the login connection). The code screen says so, and how long a code is good for.
+
+**The log.** Every step of linking writes one line. `attempt` is the server's name for the attempt (its session, which the server's own log line carries); `login` numbers the login connections the container opened, one per code asked for on a new connection. No line holds the number, a code, a name or a text; a test holds that in place.
+
+```
+pairing event=link_started attempt=5f0c8a3e-… state=number_asked
+pairing event=number_checked attempt=5f0c8a3e-… result=trunk_prefix_dropped plus=true corrected=false
+pairing event=number_confirmed attempt=5f0c8a3e-…
+pairing event=code_requested attempt=5f0c8a3e-… login=1 connection=new trigger=submit
+pairing event=code_issued attempt=5f0c8a3e-… login=1 valid_s=160
+pairing event=code_entry_arrived attempt=5f0c8a3e-… login=1 stage=primary_hello
+pairing event=pairing_completed attempt=5f0c8a3e-… login=1
+pairing event=connection_closed attempt=5f0c8a3e-… login=1 by=completion
+```
+
+| Event | Says |
+|---|---|
+| `link_started` | The server began an attempt. `state`: `number_asked`, `already_linked`, `stopped_<reason>`. |
+| `number_checked` | A number was typed. `result`: `ok`, `trunk_prefix_dropped`, `unusual`, or `refused` with `why` (`no_country_code`, `country_code_not_found`, `country_code_unknown`, `too_short`, `too_long`, `not_a_number`). `corrected=true` when it was typed into the field of the number shown back. |
+| `number_confirmed` | The person said yes to the number shown back. |
+| `code_requested` | WhatsApp is asked for a code. `connection`: `new` or `same`; `trigger`: `submit`, `refresh` (the person) or `phone` (the phone asked). |
+| `code_issued` | WhatsApp gave a code; `valid_s` is how long it is good for. |
+| `code_shown_again` | The code there is was shown again; nothing was asked. |
+| `code_refresh_asked`, `code_refresh_failed` | The phone asked for another code; it could not be had. |
+| `code_entry_arrived` | What the person typed on the phone reached the skill; `stage` is WhatsApp's word. If this line is missing, the phone never got as far as the skill: the number or the code was not the right one, or the code was dead. |
+| `pairing_completed` | Linked. |
+| `pairing_failed` | The attempt ended; `reason` is the failure code below. |
+| `passkey_requested` | WhatsApp wants a passkey, which the skill can't answer. |
+| `whatsapp_refused` | WhatsApp refused the request for a code; `status` (400, 429, …) and `text` are its own. |
+| `whatsapp_signal` | WhatsApp ended or refused the login connection: `kind` `stream_error`, `failure` or `stream_end`, with its `code`. |
+| `cancel_received` | The server said cancel: the person, a new attempt, or the screen being left. |
+| `connection_closed` | The login connection was closed. `by`: `cancel`, `new_submit` (a number was submitted again), `new_code_asked`, `expiry`, `completion`, `shutdown`, `whatsapp`, `request_failed`, `unlink`, `link_stopped`. |
+
+The library's own log is written from warnings up, plus the info lines that tell about the connection. Its other info lines are held back: they name the account ("Successfully paired" is written without the number). A test fails when a newer version of the library adds an info line the filter does not know.
+
+**Failure codes** (`reason_code` of a failed step, `reason` of `pairing_failed`): `cancelled`, `code_expired`, `too_many_codes` (429), `whatsapp_refused_<status>` (`whatsapp_refused_400`, …, `whatsapp_refused_unknown`), `whatsapp_unreachable`, `no_login_offer`, `no_code_in_time`, `connection_lost`, `unexpected_answer`, `pairing_unready`, `passkey_required`, `passkey_failed`, `pairing_not_completed`, and `link_<reason>` for a link WhatsApp stopped (`link_outdated`, `link_temp_banned`, …). WhatsApp answers a refused request with a status and one word and does not say what it refused, so a 400 is reported as a refusal without a cause; the sentence names the two causes that are known, the number and the name of the link.
 
 ## Testing
 
@@ -93,7 +145,7 @@ COPYFILE_DISABLE=1 tar czf whatsapp.tar.gz agent.yaml agent.md agent.*.md i18n c
 # serve the archive over HTTP and POST the entry to /api/v1/agents/install
 ```
 
-Then connect under "What I can do" with any number, and tell the stand-in what WhatsApp would do:
+Then connect under "What I can do" with any number that could exist (for example +49 171 2345678), and tell the stand-in what WhatsApp would do:
 
 ```sh
 docker exec <container> sh -c 'echo pair > /tmp/standin'              # the phone accepted the code
@@ -118,7 +170,9 @@ Only a first real link will tell:
 
 ## The library
 
-whatsmeow is pinned to one commit in `go.mod` (6986d8707c02, 16 Dec 2026). WhatsApp changes its protocol often and the library follows within days, so the pin has to move regularly: update it, run the tests, rebuild. The tests in `internal/wa` use the library's own types and fail if a mapping the skill relies on changes (logged out, phone gone, banned, error 463).
+whatsmeow is pinned to one commit in `go.mod` (6986d8707c02, 16 Dec 2026). WhatsApp changes its protocol often and the library follows within days, so the pin has to move regularly: update it, run the tests, rebuild. The tests in `internal/wa` use the library's own types and fail if a mapping the skill relies on changes (logged out, phone gone, banned, error 463), if the library logs an info line the filter does not know, or if it no longer hands received nodes to its debug log, which is where the skill sees the code entry arrive.
+
+The phone number tables (`github.com/nyaruka/phonenumbers`) are pinned too and age the same way: a country's new number ranges only show as "in use" after an update. They add about 4 MB to the image.
 
 ## Releasing
 

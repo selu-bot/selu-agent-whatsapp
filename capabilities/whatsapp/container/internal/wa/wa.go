@@ -33,6 +33,7 @@ import (
 type Link struct {
 	container *sqlstore.Container
 	log       waLog.Logger
+	watch     *loginWatch
 
 	mu      sync.Mutex
 	cli     *whatsmeow.Client
@@ -51,13 +52,15 @@ var _ link.Link = (*Link)(nil)
 // New opens the library's tables in db and loads the linked device, if
 // there is one.
 func New(ctx context.Context, db *sql.DB, dialect, deviceName string) (*Link, error) {
-	log := waLog.Stdout("whatsmeow", "WARN", false)
+	watch := &loginWatch{}
+	log := newLog(watch)
 	container := sqlstore.NewWithDB(db, dialect, log)
 	if err := container.Upgrade(ctx); err != nil {
 		return nil, fmt.Errorf("session tables: %w", err)
 	}
 	setDeviceProps(deviceName)
-	l := &Link{container: container, log: log, groups: map[string]groupEntry{}}
+	l := &Link{container: container, log: log, watch: watch, groups: map[string]groupEntry{}}
+	watch.seen = func(ev any) { go l.emit(ev) }
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("device: %w", err)
@@ -127,6 +130,8 @@ func (l *Link) use(device *store.Device) {
 	cli.EnableAutoReconnect = true
 	cli.AddEventHandler(func(evt any) { l.onEvent(cli, evt) })
 	l.cli = cli
+	// Only a login connection is listened in on, never a linked one.
+	l.watch.on.Store(device == nil || device.ID == nil)
 	l.ready = make(chan struct{})
 }
 
@@ -222,7 +227,7 @@ func (l *Link) PairingCode(ctx context.Context, phone, deviceName string, fresh 
 	l.mu.Unlock()
 
 	if err := cli.Connect(); err != nil {
-		return "", &link.Error{Code: link.ErrNotConnected, Detail: err.Error()}
+		return "", &link.Error{Code: link.ErrNotConnected, Detail: link.Scrub(err.Error())}
 	}
 	// The connection can take the request once WhatsApp has sent its first
 	// login offer (the QR codes, which are not used).
@@ -230,10 +235,10 @@ func (l *Link) PairingCode(ctx context.Context, phone, deviceName string, fresh 
 	case <-ready:
 	case <-ctx.Done():
 		cli.Disconnect()
-		return "", &link.Error{Code: link.ErrNotConnected, Detail: "no login offer in time"}
+		return "", &link.Error{Code: link.ErrNoLoginOffer, Detail: "no login offer in time"}
 	case <-time.After(30 * time.Second):
 		cli.Disconnect()
-		return "", &link.Error{Code: link.ErrNotConnected, Detail: "no login offer in time"}
+		return "", &link.Error{Code: link.ErrNoLoginOffer, Detail: "no login offer in time"}
 	}
 	code, err := cli.PairPhone(ctx, phone, true, pairClientType(browser), deviceName)
 	if err != nil {
@@ -242,22 +247,35 @@ func (l *Link) PairingCode(ctx context.Context, phone, deviceName string, fresh 
 	return code, pairError(err)
 }
 
+// pairError says what went wrong with a request for a pairing code, as far
+// as the library tells.  WhatsApp answers a request it refuses with a
+// status and one word ("bad-request"); it does not say what about the
+// request it refused.  The library's note that a 400 means the name of the
+// link was not accepted is one cause of several, so a 400 is passed on as
+// what it is.  Nothing of the error's own text is kept where it could quote
+// the request: that holds the phone number.
 func pairError(err error) error {
 	if err == nil {
 		return nil
 	}
 	var iq *whatsmeow.IQError
+	var missing *whatsmeow.ElementMissingError
+	var dropped *whatsmeow.DisconnectedError
 	switch {
 	case errors.Is(err, whatsmeow.ErrPhoneNumberTooShort), errors.Is(err, whatsmeow.ErrPhoneNumberIsNotInternational):
-		return &link.Error{Code: link.ErrPhoneInvalid, Detail: err.Error()}
-	case errors.As(err, &iq) && iq.Code == 400:
-		// WhatsApp checks the device name and answers 400 if it is not a
-		// common "Browser (OS)".
-		return &link.Error{Code: link.ErrNameRejected, Detail: err.Error()}
+		return &link.Error{Code: link.ErrPhoneInvalid, Detail: "refused by the library"}
 	case errors.As(err, &iq) && iq.Code == 429:
-		return &link.Error{Code: link.ErrRateLimited, Detail: err.Error()}
+		return &link.Error{Code: link.ErrRateLimited, Status: 429, Detail: iq.Text}
+	case errors.As(err, &iq):
+		return &link.Error{Code: link.ErrRefused, Status: iq.Code, Detail: iq.Text}
+	case errors.Is(err, whatsmeow.ErrIQTimedOut), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return &link.Error{Code: link.ErrNoAnswer, Detail: "no answer to the request"}
+	case errors.Is(err, whatsmeow.ErrNotConnected), errors.As(err, &dropped):
+		return &link.Error{Code: link.ErrConnectionLost, Detail: "connection dropped"}
+	case errors.As(err, &missing):
+		return &link.Error{Code: link.ErrUnexpectedAnswer, Detail: "missing " + missing.Tag}
 	}
-	return &link.Error{Code: link.ErrNotConnected, Detail: err.Error()}
+	return &link.Error{Code: link.ErrUnexpectedAnswer, Detail: link.Scrub(err.Error())}
 }
 
 // Unlink removes the linked device at WhatsApp and the keys locally.
@@ -497,13 +515,14 @@ func (l *Link) onEvent(cli *whatsmeow.Client, evt any) {
 		}
 		l.mu.Unlock()
 	case *events.PairSuccess:
+		l.watch.on.Store(false)
 		l.emit(link.EvPaired{Account: "+" + e.ID.User})
 	case *events.PairError:
-		l.emit(link.EvPairFailed{Detail: fmt.Sprint(e.Error)})
+		l.emit(link.EvPairFailed{Detail: link.Scrub(fmt.Sprint(e.Error))})
 	case *events.PairPasskeyRequest:
 		l.emit(link.EvPasskeyRequired{})
 	case *events.PairPasskeyError:
-		l.emit(link.EvPairFailed{Detail: fmt.Sprint(e.Error)})
+		l.emit(link.EvPairFailed{Detail: link.Scrub(fmt.Sprint(e.Error)), Passkey: true})
 	case *events.PairCodeRefresh:
 		l.emit(link.EvPairCodeRefresh{Manual: e.ForceManualRefresh})
 	case *events.Connected:

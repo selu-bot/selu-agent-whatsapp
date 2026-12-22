@@ -20,10 +20,10 @@ store:
   enabled: true
 
 # Linking is led by the server, in the skill's sheet under "What I can do":
-# the notice and the field for the phone number, then the pairing code, then
-# "connected".  The model never sees this tool and never asks for a number
-# or shows a code.  Its "disconnect" removes the linked device at WhatsApp
-# before the server wipes the store.
+# the notice and the field for the phone number, then the number shown back
+# for a yes, then the pairing code, then "connected".  The model never sees
+# this tool and never asks for a number or shows a code.  Its "disconnect"
+# removes the linked device at WhatsApp before the server wipes the store.
 connect:
   tool: link_account
 

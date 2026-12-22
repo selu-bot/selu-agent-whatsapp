@@ -33,7 +33,13 @@
 // The server calls one tool, ConnectTool, which the model never sees, with
 // a ConnectCall, and shows the Step it answers.  A failed call ends the
 // attempt with a fixed sentence, so everything a person can act on is a
-// Step, never an error.
+// Step, never an error.  A step that failed carries "reason_code", the
+// skill's stable word for why; the server writes it to its log and shows
+// it to nobody.
+//
+// The server knows four kinds of step and no "confirm" among them.  The
+// number is shown back as an input step whose one field is not required:
+// left empty it is a yes, filled in it is the corrected number.
 //
 // # The link is gone
 //
@@ -233,14 +239,18 @@ type Step struct {
 	Account string `json:"account,omitempty"`
 	// Reason says, for a person, why a step failed.
 	Reason *Words `json:"reason,omitempty"`
+	// ReasonCode is the skill's stable word for why a step failed, for
+	// the server's log: lowercase letters, digits and "_".  The person
+	// never sees it.  The words there are are listed in the README.
+	ReasonCode string `json:"reason_code,omitempty"`
 	// Retry is false where trying again can't help.
 	Retry *bool `json:"retry,omitempty"`
 }
 
 // Failed is a step that ends the attempt.  code is for the log and the
 // tests; the person reads why.
-func Failed(why *Words, retry bool) Step {
-	return Step{State: StateFailed, Reason: why, Retry: &retry}
+func Failed(code string, why *Words, retry bool) Step {
+	return Step{State: StateFailed, ReasonCode: code, Reason: why, Retry: &retry}
 }
 
 // ------------------------------------------------------------------- gone
