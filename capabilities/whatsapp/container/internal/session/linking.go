@@ -46,6 +46,7 @@ const (
 	evRefused       = "whatsapp_refused"    // WhatsApp refused a request; status and text are its own
 	evSignal        = "whatsapp_signal"     // WhatsApp ended or refused the login connection
 	evCancel        = "cancel_received"     // the server said cancel (the person, or leaving the screen)
+	evNumberAgain   = "number_shown_again"  // a code ended unused and the number is shown back again; why says which case
 )
 
 // Who closed a login connection.
@@ -78,6 +79,7 @@ const (
 	reasonPasskey        = "passkey_required"      // WhatsApp wants a passkey
 	reasonPasskeyFailed  = "passkey_failed"        // the passkey step itself failed
 	reasonNotCompleted   = "pairing_not_completed" // the code was accepted, linking failed after it
+	reasonEnteredNoLink  = "code_entered_no_link"  // what was typed on the phone arrived, and no link followed
 	reasonLink           = "link_"                 // + why the link is stopped ("link_outdated", …)
 )
 
@@ -124,6 +126,7 @@ func (s *Session) note(event string, fields ...string) {
 		fmt.Fprintf(&line, " %s=%s", logWord(fields[i]), logWord(link.Scrub(fields[i+1])))
 	}
 	log.Print(line.String())
+	s.trail.write(time.Now(), line.String())
 }
 
 func (s *Session) loginOf(p *rules.Pairing) string {
@@ -138,6 +141,16 @@ func (s *Session) loginOf(p *rules.Pairing) string {
 // How long a code that ran out is remembered, so that "Get a new one" still
 // knows the number.  The server gives one attempt 20 minutes.
 const pairingKept = 20 * time.Minute
+
+// How long the link may take to follow once what the person typed on the
+// phone has arrived.  It follows within seconds or not at all.
+const enteredWait = 40 * time.Second
+
+// Why the number is shown back again after a code ended unused.
+const (
+	againNothingCame = "nothing_came" // nothing came from the phone while the code was good
+	againNotTaken    = "not_taken"    // the phone was heard from, and the code was not taken
+)
 
 // The longest disconnect may take: the server waits 20 seconds for it.
 const disconnectLimit = 15 * time.Second
@@ -183,14 +196,54 @@ func (s *Session) noticeStep(problem *contract.Words) contract.Step {
 // has no step that only asks yes or no, so this is an input step with one
 // field that may stay empty: going on with it empty is the yes, and a
 // number typed into it is the way back to correct the one shown.
-func (s *Session) confirmStep(p rules.Phone) contract.Step {
-	en := []string{
-		p.Shown,
-		"Is this the number of the WhatsApp account you want to link? The code I get next is made for exactly this number and works on no other phone.",
-	}
-	de := []string{
-		p.Shown,
-		"Ist das die Nummer des WhatsApp-Kontos, das du verbinden möchtest? Der Code, den ich als Nächstes hole, gilt genau für diese Nummer und funktioniert auf keinem anderen Handy.",
+//
+// again is why it is shown once more after a code ended unused ("" the
+// first time): the step then says what happened to that code and what to
+// check, and going on gets the next code for the number, or for another.
+func (s *Session) confirmStep(p rules.Phone, again string) contract.Step {
+	life := spell(s.cfg.PairCodeTTL)
+	title := contract.W("Is this your number: "+p.Shown+"?", "Ist das deine Nummer: "+p.Shown+"?")
+	var en, de []string
+	switch again {
+	case againNothingCame:
+		title = contract.W("No code arrived. Is this your number: "+p.Shown+"?", "Kein Code angekommen. Ist das deine Nummer: "+p.Shown+"?")
+		en = []string{
+			"That code is over, and WhatsApp passed nothing on that was typed on a phone for it. Nothing was linked.",
+			p.Shown,
+			"If WhatsApp said it didn't work, the number is the most likely reason: a code works only in the WhatsApp account that uses exactly this number. " +
+				"WhatsApp shows the number of your account under Settings, when you tap your name at the top. It can be another number than the one of the SIM card in the phone.",
+			"If the time ran out: a code is good for " + life.EN + ". It helps to open WhatsApp > Settings > Linked devices > Link a device > \"Link with phone number instead\" first and to come back here for the code then.",
+		}
+		de = []string{
+			"Dieser Code ist vorbei, und WhatsApp hat nichts weitergegeben, was dafür auf einem Handy eingegeben wurde. Es wurde nichts verbunden.",
+			p.Shown,
+			"Wenn WhatsApp gemeldet hat, dass es nicht geklappt hat, liegt es am ehesten an der Nummer: Ein Code funktioniert nur in dem WhatsApp-Konto, das genau diese Nummer nutzt. " +
+				"WhatsApp zeigt die Nummer deines Kontos unter Einstellungen, wenn du oben auf deinen Namen tippst. Sie kann eine andere sein als die der SIM-Karte im Handy.",
+			"Wenn die Zeit nicht gereicht hat: Ein Code gilt " + life.DE + ". Es hilft, zuerst WhatsApp > Einstellungen > Verknüpfte Geräte > Gerät hinzufügen > „Stattdessen mit Telefonnummer verknüpfen“ zu öffnen und dann für den Code hierher zurückzukommen.",
+		}
+	case againNotTaken:
+		title = contract.W("WhatsApp did not take that code. Get a new one for "+p.Shown+"?", "WhatsApp hat den Code nicht angenommen. Neuen für "+p.Shown+" holen?")
+		en = []string{
+			"WhatsApp passed on what was typed on the phone, so the number is the right one, but the code was not taken or came too late. Nothing was linked.",
+			p.Shown,
+			"Go on to get a new code, and type exactly the 8 characters shown then. Every code works once and for " + life.EN + "; a code from before never works again.",
+		}
+		de = []string{
+			"WhatsApp hat weitergegeben, was auf dem Handy eingegeben wurde, die Nummer stimmt also, aber der Code wurde nicht angenommen oder kam zu spät. Es wurde nichts verbunden.",
+			p.Shown,
+			"Mach weiter, um einen neuen Code zu holen, und gib genau die 8 Zeichen ein, die dann gezeigt werden. Jeder Code funktioniert einmal und " + life.DE + " lang; ein früherer Code funktioniert nie wieder.",
+		}
+	default:
+		en = []string{
+			p.Shown,
+			"Is this the number of the WhatsApp account you want to link? The code I get next is made for exactly this number and works on no other phone. " +
+				"WhatsApp shows the number of your account under Settings, when you tap your name at the top.",
+		}
+		de = []string{
+			p.Shown,
+			"Ist das die Nummer des WhatsApp-Kontos, das du verbinden möchtest? Der Code, den ich als Nächstes hole, gilt genau für diese Nummer und funktioniert auf keinem anderen Handy. " +
+				"WhatsApp zeigt die Nummer deines Kontos unter Einstellungen, wenn du oben auf deinen Namen tippst.",
+		}
 	}
 	for _, n := range rules.PhoneNotes(p) {
 		en, de = append(en, n.EN), append(de, n.DE)
@@ -199,7 +252,7 @@ func (s *Session) confirmStep(p rules.Phone) contract.Step {
 	de = append(de, "Stimmt sie, mach weiter. Stimmt sie nicht, schreib die richtige Nummer in das Feld unten und mach weiter: Ich zeige sie dir noch einmal, bevor ich WhatsApp nach einem Code frage.")
 	return contract.Step{
 		State: contract.StateInput,
-		Title: contract.W("Is this your number: "+p.Shown+"?", "Ist das deine Nummer: "+p.Shown+"?"),
+		Title: title,
 		Text:  contract.W(strings.Join(en, "\n\n"), strings.Join(de, "\n\n")),
 		Fields: []contract.Field{{
 			Name:  fieldCorrection,
@@ -232,23 +285,38 @@ func spell(d time.Duration) *contract.Words {
 	return contract.W(strings.Join(en, " "), strings.Join(de, " "))
 }
 
+// shownCode is a pairing code as it is shown: the 8 characters to type,
+// without the dash the library puts in the middle.  The phone's field takes
+// 8 characters, and a client that copies the code copies what is shown.
+func shownCode(code string) string { return strings.ReplaceAll(code, "-", "") }
+
 func (s *Session) codeStep(p *rules.Pairing) contract.Step {
 	life := spell(s.cfg.PairCodeTTL)
+	title := contract.W("Type this code on your phone", "Gib diesen Code auf deinem Handy ein")
+	en := "On the phone, open WhatsApp > Settings > Linked devices > Link a device > \"Link with phone number instead\" and type these 8 characters. " +
+		"WhatsApp may also show a notification that leads there. The link will appear there as \"" + s.cfg.DeviceName + "\".\n\n"
+	de := "Öffne auf dem Handy WhatsApp > Einstellungen > Verknüpfte Geräte > Gerät hinzufügen > „Stattdessen mit Telefonnummer verknüpfen“ und gib diese 8 Zeichen ein. " +
+		"Es kann sein, dass WhatsApp auch eine Mitteilung zeigt, die dorthin führt. Die Verbindung erscheint dort als „" + s.cfg.DeviceName + "“.\n\n"
+	if p.Renewed > 0 {
+		title = contract.W("New code: WhatsApp did not take the last one", "Neuer Code: WhatsApp hat den letzten nicht angenommen")
+		en = "WhatsApp did not take the code that was typed and asked for a new one. Type this one; the one before no longer works.\n\n" + en
+		de = "WhatsApp hat den eingegebenen Code nicht angenommen und einen neuen verlangt. Gib diesen ein; der vorige funktioniert nicht mehr.\n\n" + de
+	}
 	return contract.Step{
 		State: contract.StateShow,
-		Title: contract.W("Type this code on your phone", "Gib diesen Code auf deinem Handy ein"),
+		Title: title,
 		Text: contract.W(
-			"On the phone, open WhatsApp > Settings > Linked devices > Link a device > \"Link with phone number instead\" and type this code. "+
-				"The link will appear there as \""+s.cfg.DeviceName+"\".\n\n"+
-				"There is only ever one code that works. This one is good for at most "+life.EN+", and only while you stay on this screen. "+
-				"If you leave this screen, cancel, or ask for a new code, the code shown here stops working at once, even if its time is not up: "+
-				"after asking for a new one, type only the new one.",
-			"Öffne auf dem Handy WhatsApp > Einstellungen > Verknüpfte Geräte > Gerät hinzufügen > „Stattdessen mit Telefonnummer verknüpfen“ und gib diesen Code ein. "+
-				"Die Verbindung erscheint dort als „"+s.cfg.DeviceName+"“.\n\n"+
-				"Es funktioniert immer nur ein Code. Dieser gilt höchstens "+life.DE+", und nur, solange du auf dieser Seite bleibst. "+
-				"Wenn du die Seite verlässt, abbrichst oder einen neuen Code anforderst, funktioniert der hier gezeigte Code sofort nicht mehr, auch wenn seine Zeit noch nicht um ist: "+
-				"Gib nach dem Anfordern nur noch den neuen ein."),
-		Code:       p.Code,
+			en+"You can switch to WhatsApp on this same phone: the code stays good while you are there. "+
+				"There is only ever one code that works. This one is good for at most "+life.EN+". "+
+				"If you cancel here, close this step or ask for a new code, the code shown here stops working at once, even if its time is not up: "+
+				"after asking for a new one, type only the new one.\n\n"+
+				"If WhatsApp says it didn't work, come back here: this step then says what happened and how to go on.",
+			de+"Du kannst auf demselben Handy zu WhatsApp wechseln: Der Code bleibt gültig, während du dort bist. "+
+				"Es funktioniert immer nur ein Code. Dieser gilt höchstens "+life.DE+". "+
+				"Wenn du hier abbrichst, diesen Schritt schließt oder einen neuen Code anforderst, funktioniert der hier gezeigte Code sofort nicht mehr, auch wenn seine Zeit noch nicht um ist: "+
+				"Gib nach dem Anfordern nur noch den neuen ein.\n\n"+
+				"Wenn WhatsApp meldet, dass es nicht geklappt hat, komm hierher zurück: Dieser Schritt sagt dann, was passiert ist und wie es weitergeht."),
+		Code:       shownCode(p.Code),
 		ExpiresAt:  contract.Time(p.ExpiresAt),
 		CanRefresh: true,
 		PollAfterS: 2,
@@ -284,7 +352,12 @@ var (
 	wordsNumberAgain = contract.W(
 		"I no longer have the number you typed. Enter it again.",
 		"Ich habe die Nummer, die du eingegeben hast, nicht mehr. Gib sie noch einmal ein.")
-	wordsStopped = contract.W("Stopped. Nothing was linked.", "Abgebrochen. Es wurde nichts verbunden.")
+	wordsStopped       = contract.W("Stopped. Nothing was linked.", "Abgebrochen. Es wurde nichts verbunden.")
+	wordsEnteredNoLink = contract.W(
+		"WhatsApp passed on the code that was typed on the phone, but no link followed. Nothing was linked. "+
+			"Most often the code typed was not the one shown last. Try again and type the 8 characters exactly as they are shown. If it keeps happening, the skill probably needs an update.",
+		"WhatsApp hat den auf dem Handy eingegebenen Code weitergegeben, aber es kam keine Verbindung zustande. Es wurde nichts verbunden. "+
+			"Meist war der eingegebene Code nicht der zuletzt gezeigte. Versuch es noch einmal und gib die 8 Zeichen genau so ein, wie sie gezeigt werden. Passiert es immer wieder, braucht der Skill vermutlich ein Update.")
 )
 
 // wordsRefused is the sentence for a request WhatsApp refused with a
@@ -366,12 +439,21 @@ func (s *Session) Link(ctx context.Context, c contract.ConnectCall) (any, error)
 		return s.linkPoll(), nil
 	case contract.ActionRefresh:
 		s.mu.Lock()
-		p := s.pairing
+		s.expirePairing(s.now())
+		p, pending, again := s.pairing, s.pending, s.again
 		s.mu.Unlock()
-		if p == nil {
-			return s.linkPoll(), nil
+		switch {
+		case p != nil:
+			return s.linkCode(ctx, p.Phone, true), nil
+		case again != "" && pending != nil:
+			// Asked from a screen that still shows the code that ended:
+			// a new code for the number is what is meant.
+			s.mu.Lock()
+			s.pending, s.again = nil, ""
+			s.mu.Unlock()
+			return s.linkCode(ctx, pending.Digits, true), nil
 		}
-		return s.linkCode(ctx, p.Phone, true), nil
+		return s.linkPoll(), nil
 	case contract.ActionCancel:
 		s.linkCancel(c.Attempt)
 		return contract.Failed(reasonCancelled, wordsStopped, true), nil
@@ -416,7 +498,7 @@ func (s *Session) linkStart(ctx context.Context, attempt string) contract.Step {
 	}
 	s.mu.Lock()
 	s.attempt = attempt
-	s.pending = nil
+	s.pending, s.again = nil, ""
 	s.mu.Unlock()
 	s.note(evStarted, "state", "number_asked")
 	return s.noticeStep(nil)
@@ -450,7 +532,7 @@ func (s *Session) linkSubmit(ctx context.Context, values map[string]string) cont
 	phone, problem := rules.CheckPhone(typed)
 	if problem != nil {
 		s.mu.Lock()
-		s.pending = nil
+		s.pending, s.again = nil, ""
 		s.mu.Unlock()
 		s.note(evNumberChecked, "result", "refused", "why", problem.Code)
 		return s.noticeStep(problem.Words)
@@ -460,16 +542,16 @@ func (s *Session) linkSubmit(ctx context.Context, values map[string]string) cont
 		return s.linkConfirmed(ctx, *pending)
 	}
 	s.mu.Lock()
-	s.pending = &phone
+	s.pending, s.again = &phone, ""
 	s.mu.Unlock()
 	s.note(evNumberChecked, "result", phone.Result(), "plus", strconv.FormatBool(!phone.NoPlus), "corrected", strconv.FormatBool(!entered))
-	return s.confirmStep(phone)
+	return s.confirmStep(phone, "")
 }
 
 // linkConfirmed is the person's yes to the number shown back.
 func (s *Session) linkConfirmed(ctx context.Context, phone rules.Phone) contract.Step {
 	s.mu.Lock()
-	s.pending = nil
+	s.pending, s.again, s.number = nil, "", &phone
 	s.mu.Unlock()
 	s.note(evNumberOK)
 	return s.linkCode(ctx, phone.Digits, false)
@@ -581,6 +663,10 @@ func (s *Session) linkCode(ctx context.Context, digits string, fresh bool) contr
 	s.setStop(link.NeverStopped, time.Time{}, "")
 	p := rules.NewPairing(digits, code, opened, s.cfg.PairCodeTTL)
 	p.Login = number
+	if old != nil && old.Phone == digits {
+		// What is known about the number stays known.
+		p.Heard = old.Heard
+	}
 	s.pairing = p
 	s.note(evCodeIssued, "login", login, "valid_s", strconv.Itoa(int(p.ExpiresAt.Sub(s.now()).Round(time.Second)/time.Second)))
 	return s.codeStep(p)
@@ -593,6 +679,7 @@ func (s *Session) linkCode(ctx context.Context, digits string, fresh bool) contr
 func (s *Session) linkPoll() contract.Step {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.expirePairing(s.now())
 	reason, until := s.stopReason()
 	switch {
 	case reason != link.NeverStopped:
@@ -603,6 +690,9 @@ func (s *Session) linkPoll() contract.Step {
 		return s.pairFail.step()
 	case s.pairing != nil:
 		return s.codeStep(s.pairing)
+	case s.again != "" && s.pending != nil:
+		// The code ended unused: what happened, and the number once more.
+		return s.confirmStep(*s.pending, s.again)
 	}
 	return contract.Failed(reasonCodeExpired, wordsStartAgain, true)
 }
@@ -617,7 +707,7 @@ func (s *Session) linkCancel(attempt string) {
 	current := attempt == "" || s.attempt == "" || attempt == s.attempt
 	p := s.pairing
 	if current {
-		s.pairing, s.pairFail, s.pending, s.attempt = nil, nil, nil, ""
+		s.pairing, s.pairFail, s.pending, s.number, s.again, s.attempt = nil, nil, nil, nil, "", ""
 	}
 	s.mu.Unlock()
 	s.note(evCancel, "of", attempt, "current", strconv.FormatBool(current), "code_shown", strconv.FormatBool(p != nil))
@@ -629,23 +719,52 @@ func (s *Session) linkCancel(attempt string) {
 	}
 }
 
-// expirePairing lets a half-made link end by itself: the server sends no
-// cancel when it restarts.  The login connection of a code that ran out is
-// closed, and the attempt is forgotten once nobody can ask for a new code
-// any more.  Called with the session's lock held.
+// expirePairing ends what can't go on by itself, since the server sends no
+// cancel when it restarts and a person who is in WhatsApp sees nothing of
+// this skill.  Called with the session's lock held.
+//
+//   - What was typed on the phone arrived and no link followed in time:
+//     the attempt fails, and says so.
+//   - A code ran out, or WhatsApp closed its connection: the login
+//     connection is closed, and the step becomes the number shown back
+//     again, saying whether anything came from the phone for that code.
+//     Going on with it gets the next code.  A code that ended is never left
+//     on the screen as the step to act on: the only thing it offered was
+//     another code for the same number, which is no way on when the number
+//     is the reason.
+//   - The number shown back again is forgotten once the server's attempt
+//     can't be going on any more.
 func (s *Session) expirePairing(now time.Time) {
+	if s.again != "" && now.Sub(s.againAt) > pairingKept {
+		s.pending, s.again = nil, ""
+	}
 	p := s.pairing
-	if p == nil || !p.Expired(now) {
+	if p == nil {
 		return
 	}
-	if now.Sub(p.ExpiresAt) > pairingKept {
-		s.pairing, s.pairFail = nil, nil
+	if s.pairFail == nil && !p.Entered.IsZero() && now.Sub(p.Entered) > enteredWait && !s.ln.Linked() {
+		s.note(evFailed, "login", strconv.Itoa(p.Login), "reason", reasonEnteredNoLink)
+		s.pairFail = &failure{code: reasonEnteredNoLink, words: wordsEnteredNoLink, retry: true}
+		// The code is of no use any more.
+		if now.Before(p.ExpiresAt) {
+			p.ExpiresAt = now
+		}
 	}
-	if p.HungUp {
+	if !p.Expired(now) {
 		return
 	}
 	wasOpen := p.Open()
 	p.HungUp = true
+	s.pairing = nil
+	if s.pairFail == nil && s.number != nil {
+		number := *s.number
+		why := againNothingCame
+		if p.Heard {
+			why = againNotTaken
+		}
+		s.pending, s.again, s.againAt = &number, why, now
+		s.note(evNumberAgain, "login", strconv.Itoa(p.Login), "why", why)
+	}
 	go func() {
 		// A request for a new code is replacing the connection anyway.
 		if !s.linkMu.TryLock() {
@@ -653,7 +772,7 @@ func (s *Session) expirePairing(now time.Time) {
 		}
 		defer s.linkMu.Unlock()
 		s.mu.Lock()
-		still := s.pairing == p || s.pairing == nil
+		still := s.pairing == nil
 		s.mu.Unlock()
 		if still && !s.ln.Linked() {
 			s.ln.Disconnect()

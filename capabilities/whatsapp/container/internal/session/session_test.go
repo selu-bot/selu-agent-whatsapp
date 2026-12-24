@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -829,7 +831,7 @@ func TestPairingCodeExpiryAndFreshCode(t *testing.T) {
 	start := w.clock.now()
 
 	s := askCode(t, w, "+49 170 1234567")
-	if s.State != contract.StateShow || s.Code != "AAAA-1111" || !s.CanRefresh || !strings.Contains(s.Text.EN, "Chrome (Linux)") {
+	if s.State != contract.StateShow || s.Code != "AAAA1111" || !s.CanRefresh || !strings.Contains(s.Text.EN, "Chrome (Linux)") {
 		t.Fatalf("first step: %+v", s)
 	}
 	if s.ExpiresAt != contract.Time(start.Add(160*time.Second)) {
@@ -852,39 +854,33 @@ func TestPairingCodeExpiryAndFreshCode(t *testing.T) {
 		t.Fatalf("polling contacted WhatsApp: %d requests", len(w.fake.Stats().PairCalls))
 	}
 	// The same number submitted again with time left: the same code.
-	if again := askCode(t, w, "+49 170 1234567"); again.Code != "AAAA-1111" || len(w.fake.Stats().PairCalls) != 1 {
+	if again := askCode(t, w, "+49 170 1234567"); again.Code != "AAAA1111" || len(w.fake.Stats().PairCalls) != 1 {
 		t.Fatalf("with 100 s left: %+v", again)
 	}
 
 	// The phone asks for a fresh code on the same connection: the code
 	// changes, the end does not.
 	w.fake.Emit(link.EvPairCodeRefresh{})
-	waitFor(t, func() bool { return connect(t, w, contract.ActionPoll).Code == "BBBB-2222" })
+	waitFor(t, func() bool { return connect(t, w, contract.ActionPoll).Code == "BBBB2222" })
 	if st := connect(t, w, contract.ActionPoll); st.ExpiresAt != contract.Time(start.Add(160*time.Second)) {
 		t.Errorf("a fresh code moved the expiry to %s", st.ExpiresAt)
 	}
 	if got := w.fake.Stats().PairCalls[1]; !strings.HasSuffix(got, "|true") {
 		t.Errorf("fresh code asked with %q", got)
 	}
-	// A refresh the phone wants done by hand is not done behind its back.
-	w.fake.Emit(link.EvPairCodeRefresh{Manual: true})
-	time.Sleep(50 * time.Millisecond)
-	if len(w.fake.Stats().PairCalls) != 2 {
-		t.Errorf("a manual refresh asked for a code")
-	}
 	// The person presses "Get a new one" with time left: another code on
 	// the same connection, the same end.
 	s = connect(t, w, contract.ActionRefresh)
-	if s.Code != "CCCC-3333" || s.ExpiresAt != contract.Time(start.Add(160*time.Second)) || !strings.HasSuffix(w.fake.Stats().PairCalls[2], "|true") {
+	if s.Code != "CCCC3333" || s.ExpiresAt != contract.Time(start.Add(160*time.Second)) || !strings.HasSuffix(w.fake.Stats().PairCalls[2], "|true") {
 		t.Fatalf("refresh with time left: %+v %v", s, w.fake.Stats().PairCalls)
 	}
 
-	// Past its time the step stays the same: the server's clients count
-	// down to expires_at and offer a new one.  The login connection is
-	// closed by the skill itself.
+	// Past its time the code is not left on the screen: the login
+	// connection is closed by the skill itself, once, and the number is
+	// shown back.
 	disconnects := w.fake.Stats().Disconnects
 	w.after(101 * time.Second)
-	if st := connect(t, w, contract.ActionPoll); !reflect.DeepEqual(st, s) {
+	if st := connect(t, w, contract.ActionPoll); !shownBack(st) {
 		t.Fatalf("after 161 s: %+v", st)
 	}
 	waitFor(t, func() bool { return w.fake.Stats().Disconnects == disconnects+1 })
@@ -893,27 +889,268 @@ func TestPairingCodeExpiryAndFreshCode(t *testing.T) {
 	if w.fake.Stats().Disconnects != disconnects+1 {
 		t.Error("the login connection of a code that ran out was closed more than once")
 	}
-	// "Get a new one" gives a fresh code on a new connection, with the
-	// full time, without the number being typed again.
+	// "Get a new one", asked from a screen that still shows the code that
+	// ended, gives a fresh code on a new connection, with the full time,
+	// without the number being typed again.
 	restart := w.clock.now()
 	s = connect(t, w, contract.ActionRefresh)
-	if s.Code != "DDDD-4444" || s.ExpiresAt != contract.Time(restart.Add(160*time.Second)) {
+	if s.Code != "DDDD4444" || s.ExpiresAt != contract.Time(restart.Add(160*time.Second)) {
 		t.Fatalf("fresh code: %+v", s)
 	}
 	if got := w.fake.Stats().PairCalls[3]; got != "491701234567|Chrome (Linux)|false" {
 		t.Errorf("after expiry the code was asked on the old connection: %q", got)
 	}
 
-	// WhatsApp closing the login connection ends the code; a refresh then
+	// WhatsApp closing the login connection ends the code; going on then
 	// opens a new one.
 	w.fake.Emit(link.EvPairingClosed{})
-	if s = connect(t, w, contract.ActionRefresh); s.Code != "EEEE-5555" || !strings.HasSuffix(w.fake.Stats().PairCalls[4], "|false") {
+	if st := connect(t, w, contract.ActionPoll); !shownBack(st) {
+		t.Fatalf("after WhatsApp closed the connection: %+v", st)
+	}
+	if s = submit(t, w, map[string]string{}); s.Code != "EEEE5555" || !strings.HasSuffix(w.fake.Stats().PairCalls[4], "|false") {
 		t.Fatalf("after closing: %+v", s)
 	}
 	// A code with too little time left is replaced, not shown.
 	w.clock.add(130 * time.Second)
-	if s = askCode(t, w, "+49 170 1234567"); s.Code != "FFFF-6666" {
+	if s = askCode(t, w, "+49 170 1234567"); s.Code != "FFFF6666" {
 		t.Fatalf("a code with 30 s left was shown again: %+v", s)
+	}
+}
+
+// A code that ended without anything coming from the phone: the person is
+// told, sees the number again and can go on with it or correct it.  This is
+// what a person finds who typed the code in WhatsApp, was told there that
+// it did not work, and comes back.
+func TestACodeThatEndedUnusedShowsTheNumberAgain(t *testing.T) {
+	w := unlinked(t)
+	w.fake.Set(func(f *linktest.Fake) { f.Codes = []string{"AAAA-1111", "BBBB-2222", "CCCC-3333"} })
+	connect(t, w, contract.ActionStart)
+	if s := askCode(t, w, "+49 170 1234567"); s.State != contract.StateShow {
+		t.Fatalf("code: %+v", s)
+	}
+	w.after(161 * time.Second)
+	s := connect(t, w, contract.ActionPoll)
+	if !shownBack(s) || s.Fields[0].Required {
+		t.Fatalf("after the code ran out: %+v", s)
+	}
+	for _, must := range []string{"No code arrived", "+49 170 1234567"} {
+		if !strings.Contains(s.Title.EN, must) {
+			t.Errorf("the title does not say %q: %s", must, s.Title.EN)
+		}
+	}
+	for _, must := range []string{"passed nothing on", "Nothing was linked", "+49 170 1234567", "the number is the most likely reason", "tap your name", "SIM card", "2 minutes 40 seconds", "go on", "right number into the field below"} {
+		if !strings.Contains(s.Text.EN, must) {
+			t.Errorf("the step does not say %q: %s", must, s.Text.EN)
+		}
+	}
+	for _, must := range []string{"nichts weitergegeben", "Es wurde nichts verbunden", "+49 170 1234567", "am ehesten an der Nummer", "auf deinen Namen tippst", "SIM-Karte", "2 Minuten 40 Sekunden"} {
+		if !strings.Contains(s.Text.DE, must) {
+			t.Errorf("the step does not say %q in German: %s", must, s.Text.DE)
+		}
+	}
+	// Asked again while nothing changed: the same step, and WhatsApp is
+	// left alone.
+	for i := 0; i < 5; i++ {
+		if again := connect(t, w, contract.ActionPoll); !reflect.DeepEqual(again, s) {
+			t.Fatalf("poll changed the step: %+v", again)
+		}
+	}
+	if len(w.fake.Stats().PairCalls) != 1 {
+		t.Fatal("WhatsApp was asked for a code nobody asked for")
+	}
+	// Another number typed into it is shown back plainly, and its yes gets
+	// a code for that number on a new connection.
+	s = submit(t, w, map[string]string{"correction": "+49 172 7654321"})
+	if !shownBack(s) || !strings.HasPrefix(s.Title.EN, "Is this your number: +49 172 7654321") || strings.Contains(s.Text.EN, "passed nothing on") {
+		t.Fatalf("the corrected number: %+v", s)
+	}
+	if s = submit(t, w, map[string]string{}); s.State != contract.StateShow || s.Code != "BBBB2222" {
+		t.Fatalf("code for the corrected number: %+v", s)
+	}
+	if got := w.fake.Stats().PairCalls[1]; got != "491727654321|Chrome (Linux)|false" {
+		t.Errorf("the code was asked with %q", got)
+	}
+	// That one runs out too: going on as it is gets the next code for the
+	// number last said yes to.
+	w.after(161 * time.Second)
+	if s = connect(t, w, contract.ActionPoll); !shownBack(s) || !strings.Contains(s.Title.EN, "+49 172 7654321") {
+		t.Fatalf("after the second code ran out: %+v", s)
+	}
+	if s = submit(t, w, map[string]string{}); s.State != contract.StateShow || s.Code != "CCCC3333" {
+		t.Fatalf("the next code: %+v", s)
+	}
+	if got := w.fake.Stats().PairCalls[2]; got != "491727654321|Chrome (Linux)|false" {
+		t.Errorf("the code was asked with %q", got)
+	}
+	// A number that can't be one goes back to the notice, as at the start.
+	w.after(161 * time.Second)
+	connect(t, w, contract.ActionPoll)
+	if s = submit(t, w, map[string]string{"correction": "0172 7654321"}); s.State != contract.StateInput || s.Fields[0].Name != "phone" {
+		t.Fatalf("a national number as correction: %+v", s)
+	}
+	if s = connect(t, w, contract.ActionPoll); s.State != contract.StateFailed || !*s.Retry {
+		t.Fatalf("poll with nothing under way: %+v", s)
+	}
+}
+
+// What comes from the phone is only passed on for the account the number
+// belongs to.  A code the phone was heard about and did not take is not
+// blamed on the number.
+func TestACodeThePhoneDidNotTake(t *testing.T) {
+	// The phone asks for another code: the new one says that the last was
+	// not taken, so a person who comes back from WhatsApp does not type
+	// the one they remember.
+	w := unlinked(t)
+	w.fake.Set(func(f *linktest.Fake) { f.Codes = []string{"AAAA-1111", "BBBB-2222", "CCCC-3333"} })
+	connect(t, w, contract.ActionStart)
+	first := askCode(t, w, "+49 170 1234567")
+	if strings.Contains(first.Title.EN, "did not take") {
+		t.Fatalf("the first code: %+v", first)
+	}
+	w.fake.Emit(link.EvPairCodeEntered{Stage: "primary_hello"})
+	w.fake.Emit(link.EvPairCodeRefresh{})
+	waitFor(t, func() bool { return connect(t, w, contract.ActionPoll).Code == "BBBB2222" })
+	s := connect(t, w, contract.ActionPoll)
+	if s.State != contract.StateShow || !strings.Contains(s.Title.EN, "did not take the last one") || !strings.Contains(s.Text.EN, "the one before no longer works") ||
+		!strings.Contains(s.Title.DE, "nicht angenommen") {
+		t.Fatalf("the replaced code: %+v", s)
+	}
+	// What was typed was for the code before: it is not waited for.
+	w.after(60 * time.Second)
+	if s = connect(t, w, contract.ActionPoll); s.State != contract.StateShow {
+		t.Fatalf("a minute after the phone asked for another code: %+v", s)
+	}
+	// It runs out as well: the number is not doubted.
+	w.after(101 * time.Second)
+	s = connect(t, w, contract.ActionPoll)
+	if !shownBack(s) || !strings.Contains(s.Title.EN, "did not take that code") || !strings.Contains(s.Text.EN, "the number is the right one") ||
+		strings.Contains(s.Text.EN, "most likely reason") || !strings.Contains(s.Text.DE, "die Nummer stimmt also") {
+		t.Fatalf("after a code the phone was heard about ran out: %+v", s)
+	}
+	if s = submit(t, w, map[string]string{}); s.State != contract.StateShow || s.Code != "CCCC3333" {
+		t.Fatalf("the next code: %+v", s)
+	}
+
+	// A code WhatsApp wants replaced by hand is not left on the screen as
+	// good, and is not replaced behind the person's back.
+	w = unlinked(t)
+	connect(t, w, contract.ActionStart)
+	askCode(t, w, "+49 170 1234567")
+	disconnects := w.fake.Stats().Disconnects
+	w.fake.Emit(link.EvPairCodeRefresh{Manual: true})
+	s = connect(t, w, contract.ActionPoll)
+	if !shownBack(s) || !strings.Contains(s.Title.EN, "did not take that code") {
+		t.Fatalf("after WhatsApp asked for a code by hand: %+v", s)
+	}
+	waitFor(t, func() bool { return w.fake.Stats().Disconnects == disconnects+1 })
+	if len(w.fake.Stats().PairCalls) != 1 {
+		t.Error("a code was asked for that the person did not ask for")
+	}
+}
+
+// What the person typed on the phone arrives and nothing follows: the
+// attempt does not sit there showing a code as if it were still waited for.
+func TestACodeThatWasTypedAndNoLinkFollowed(t *testing.T) {
+	w := unlinked(t)
+	connect(t, w, contract.ActionStart)
+	askCode(t, w, "+49 170 1234567")
+	w.after(20 * time.Second)
+	w.fake.Emit(link.EvPairCodeEntered{Stage: "primary_hello"})
+	w.after(30 * time.Second)
+	if s := connect(t, w, contract.ActionPoll); s.State != contract.StateShow {
+		t.Fatalf("30 s after the code was typed: %+v", s)
+	}
+	disconnects := w.fake.Stats().Disconnects
+	w.after(11 * time.Second)
+	s := connect(t, w, contract.ActionPoll)
+	if s.State != contract.StateFailed || s.ReasonCode != "code_entered_no_link" || !*s.Retry ||
+		!strings.Contains(s.Reason.EN, "no link followed") || !strings.Contains(s.Reason.EN, "Nothing was linked") || !strings.Contains(s.Reason.DE, "keine Verbindung zustande") {
+		t.Fatalf("41 s after the code was typed: %+v", s)
+	}
+	// Nothing is left open behind it, and it stays what it is.
+	waitFor(t, func() bool { return w.fake.Stats().Disconnects == disconnects+1 })
+	w.after(5 * time.Minute)
+	if again := connect(t, w, contract.ActionPoll); again.ReasonCode != "code_entered_no_link" {
+		t.Fatalf("later: %+v", again)
+	}
+	// Starting again works.
+	connect(t, w, contract.ActionStart)
+	if s = askCode(t, w, "+49 170 1234567"); s.State != contract.StateShow || len(w.fake.Stats().PairCalls) != 2 {
+		t.Fatalf("after starting again: %+v", s)
+	}
+
+	// The link that follows in time is simply the link.
+	w = unlinked(t)
+	connect(t, w, contract.ActionStart)
+	askCode(t, w, "+49 170 1234567")
+	w.fake.Emit(link.EvPairCodeEntered{Stage: "primary_hello"})
+	w.after(5 * time.Second)
+	w.fake.Set(func(f *linktest.Fake) { f.IsLinked, f.IsConnected = true, true })
+	w.fake.Emit(link.EvPaired{Account: "+491701234567"})
+	w.after(2 * time.Minute)
+	if s = connect(t, w, contract.ActionPoll); s.State != contract.StateDone {
+		t.Fatalf("after pairing: %+v", s)
+	}
+}
+
+// The code is shown as what is typed: 8 characters.  A client that copies
+// it copies what is shown, and the field on the phone takes 8 characters.
+func TestTheCodeIsShownAsTheCharactersToType(t *testing.T) {
+	w := unlinked(t)
+	w.fake.Set(func(f *linktest.Fake) { f.Codes = []string{"K7QX-M2ZP"} })
+	connect(t, w, contract.ActionStart)
+	s := askCode(t, w, "+49 170 1234567")
+	if s.Code != "K7QXM2ZP" || !strings.Contains(s.Text.EN, "these 8 characters") || !strings.Contains(s.Text.DE, "diese 8 Zeichen") {
+		t.Fatalf("code step: %+v", s)
+	}
+}
+
+// The pairing log is kept beside the store as well, where it outlives the
+// container, and holds the same lines.
+func TestThePairingLogIsKeptBesideTheStore(t *testing.T) {
+	w := unlinked(t)
+	path := filepath.Join(t.TempDir(), TrailName)
+	w.s.KeepTrail(path)
+	w.fake.Set(func(f *linktest.Fake) { f.Codes = []string{"K7QX-M2ZP"} })
+	connect(t, w, contract.ActionStart)
+	askCode(t, w, "+49 0171 2345678")
+	w.after(161 * time.Second)
+	connect(t, w, contract.ActionPoll)
+	waitFor(t, func() bool {
+		kept, _ := os.ReadFile(path)
+		return strings.Contains(string(kept), "event=connection_closed")
+	})
+	kept, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, must := range []string{"event=link_started", "event=number_checked", "event=code_issued", "event=number_shown_again", "why=nothing_came", "by=expiry"} {
+		if !strings.Contains(string(kept), must) {
+			t.Errorf("the kept log does not hold %q:\n%s", must, kept)
+		}
+	}
+	line := regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z pairing event=[a-z_]+ attempt=[A-Za-z0-9_.#-]+( [a-z_]+=[A-Za-z0-9_.#-]+)*$`)
+	for _, l := range strings.Split(strings.TrimSpace(string(kept)), "\n") {
+		if !line.MatchString(l) {
+			t.Errorf("not a line of the pairing log: %s", l)
+		}
+		for _, secret := range []string{"491712345678", "1712345678", "2345678", "K7QX", "M2ZP"} {
+			if strings.Contains(l, secret) {
+				t.Errorf("the kept log holds %q: %s", secret, l)
+			}
+		}
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("the kept log is readable by others: %v %v", info, err)
+	}
+	// A file that grew large starts again instead of growing on.
+	w.s.Close()
+	if err := os.WriteFile(path, make([]byte, trailLimit+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.s.KeepTrail(path)
+	if info, err := os.Stat(path); err != nil || info.Size() != 0 {
+		t.Errorf("a large log was kept: %v %v", info, err)
 	}
 }
 
@@ -926,9 +1163,10 @@ func TestHalfMadeLinkEndsByItself(t *testing.T) {
 	disconnects := w.fake.Stats().Disconnects
 	w.after(161 * time.Second)
 	waitFor(t, func() bool { return w.fake.Stats().Disconnects == disconnects+1 })
-	// For as long as an attempt can last, a new code can be asked for.
+	// For as long as an attempt can last, a new code can be asked for:
+	// the number is shown back and waits for the yes.
 	w.after(19 * time.Minute)
-	if s := connect(t, w, contract.ActionPoll); s.State != contract.StateShow {
+	if s := connect(t, w, contract.ActionPoll); !shownBack(s) {
 		t.Fatalf("19 minutes later: %+v", s)
 	}
 	// Then the number is forgotten too.
@@ -1221,12 +1459,12 @@ func TestTheCodeScreenSaysThatOnlyOneCodeWorks(t *testing.T) {
 	w := unlinked(t)
 	connect(t, w, contract.ActionStart)
 	s := askCode(t, w, "+49 170 1234567")
-	for _, must := range []string{"only ever one code", "at most 2 minutes 40 seconds", "stay on this screen", "leave this screen", "ask for a new code", "stops working at once", "only the new one"} {
+	for _, must := range []string{"these 8 characters", "notification", "only ever one code", "at most 2 minutes 40 seconds", "switch to WhatsApp on this same phone", "stays good while you are there", "ask for a new code", "stops working at once", "only the new one", "come back here"} {
 		if !strings.Contains(s.Text.EN, must) {
 			t.Errorf("the code screen does not say %q: %s", must, s.Text.EN)
 		}
 	}
-	for _, must := range []string{"immer nur ein Code", "höchstens 2 Minuten 40 Sekunden", "auf dieser Seite bleibst", "neuen Code anforderst", "sofort nicht mehr", "nur noch den neuen"} {
+	for _, must := range []string{"diese 8 Zeichen", "Mitteilung", "immer nur ein Code", "höchstens 2 Minuten 40 Sekunden", "auf demselben Handy zu WhatsApp wechseln", "bleibt gültig, während du dort bist", "neuen Code anforderst", "sofort nicht mehr", "nur noch den neuen", "komm hierher zurück"} {
 		if !strings.Contains(s.Text.DE, must) {
 			t.Errorf("the code screen does not say %q in German: %s", must, s.Text.DE)
 		}
@@ -1244,7 +1482,7 @@ func TestTheCodeScreenSaysThatOnlyOneCodeWorks(t *testing.T) {
 	// time it would have had.
 	w.clock.add(30 * time.Second)
 	w.fake.Emit(link.EvPairingClosed{})
-	if st := connect(t, w, contract.ActionPoll); st.State != contract.StateShow || st.ExpiresAt != contract.Time(w.clock.now()) {
+	if st := connect(t, w, contract.ActionPoll); st.State == contract.StateShow {
 		t.Fatalf("after WhatsApp closed the connection: %+v", st)
 	}
 }

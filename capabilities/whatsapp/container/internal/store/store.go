@@ -144,6 +144,9 @@ func isNotADatabase(err error) bool {
 		strings.Contains(text, "notadb") || strings.Contains(text, "corrupt")
 }
 
+// Dir is the directory the store lives in: the person's private volume.
+func (s *Store) Dir() string { return s.dir }
+
 // DB is the connection pool, for the library's own tables.
 func (s *Store) DB() *sql.DB { return s.db }
 

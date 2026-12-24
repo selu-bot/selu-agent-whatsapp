@@ -325,6 +325,16 @@ type Pairing struct {
 	// HungUp is set once the skill itself closed the login connection of a
 	// code that ran out.
 	HungUp bool
+	// Entered is when what the person typed on the phone last reached the
+	// skill for the code shown; zero while nothing came.
+	Entered time.Time
+	// Heard is set once anything came from the phone for this attempt: a
+	// code that was typed, or the phone asking for another one.  WhatsApp
+	// only passes those on for the account the number belongs to, so the
+	// number is that account's.
+	Heard bool
+	// Renewed counts the codes the phone asked to have replaced.
+	Renewed int
 }
 
 // NewPairing starts an attempt on a login connection opened at openedAt.

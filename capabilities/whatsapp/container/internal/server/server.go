@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -102,6 +103,8 @@ func (s *Server) sessionFor(ctx context.Context, contextJSON []byte) (*session.S
 		log.Printf("session: %v", err)
 		return nil, contract.Fail("store_unavailable", "The private store for the WhatsApp link can't be used.")
 	}
+	// The pairing log outlives the container: it is kept in the volume too.
+	sess.KeepTrail(filepath.Join(st.Dir(), session.TrailName))
 	runCtx, cancel := context.WithCancel(context.Background())
 	go sess.Run(runCtx)
 	s.session, s.st, s.owner, s.cancel = sess, st, access, cancel

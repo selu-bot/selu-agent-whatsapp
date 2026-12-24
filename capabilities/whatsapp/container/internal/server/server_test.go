@@ -23,6 +23,7 @@ import (
 	"selu-agent-whatsapp/internal/link"
 	"selu-agent-whatsapp/internal/link/linktest"
 	"selu-agent-whatsapp/internal/pb"
+	"selu-agent-whatsapp/internal/session"
 	"selu-agent-whatsapp/internal/store"
 )
 
@@ -226,7 +227,7 @@ func TestConnectStepOverTheWire(t *testing.T) {
 	if got := r.fake.Stats().PairCalls; len(got) != 1 || !strings.HasPrefix(got[0], "491701234567|") {
 		t.Fatalf("code asked with %v", got)
 	}
-	if step["state"] != "show" || step["code"] != "AAAA-BBBB" || step["can_refresh"] != true || step["poll_after_s"] != float64(2) {
+	if step["state"] != "show" || step["code"] != "AAAABBBB" || step["can_refresh"] != true || step["poll_after_s"] != float64(2) {
 		t.Fatalf("submit: %v", step)
 	}
 	if _, err := time.Parse(time.RFC3339, step["expires_at"].(string)); err != nil {
@@ -239,6 +240,12 @@ func TestConnectStepOverTheWire(t *testing.T) {
 	r.fake.Emit(link.EvPaired{Account: "+491700000000"})
 	if step = call("poll", nil); step["state"] != "done" || step["account"] != "+491700000000" {
 		t.Fatalf("after pairing: %v", step)
+	}
+	// The pairing log is kept in the person's volume, beside the store,
+	// where it outlives this container.
+	if kept, err := os.ReadFile(filepath.Join(r.dir, session.TrailName)); err != nil ||
+		!strings.Contains(string(kept), "event=code_issued") || !strings.Contains(string(kept), "event=pairing_completed") || strings.Contains(string(kept), "1701234567") {
+		t.Fatalf("the kept pairing log: %v\n%s", err, kept)
 	}
 	// A failed step says why to the person and, as a code, to the server's
 	// log.

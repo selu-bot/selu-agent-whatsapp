@@ -228,7 +228,7 @@ type Step struct {
 	Title  *Words  `json:"title,omitempty"`
 	Text   *Words  `json:"text,omitempty"`
 	Fields []Field `json:"fields,omitempty"`
-	// Code is the pairing code to show, "ABCD-EFGH".
+	// Code is the pairing code to show: the 8 characters to type, "ABCDEFGH".
 	Code string `json:"code,omitempty"`
 	// ExpiresAt is when the code stops working.
 	ExpiresAt  string `json:"expires_at,omitempty"`

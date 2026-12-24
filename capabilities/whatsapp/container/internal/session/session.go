@@ -75,6 +75,10 @@ type Session struct {
 	pairing  *rules.Pairing
 	pairFail *failure     // why the current pairing can't go on
 	pending  *rules.Phone // the number shown back, waiting for the person's yes
+	number   *rules.Phone // the number the person said yes to, for showing it back again
+	again    string       // why the number is shown back again after a code; "" if it is not
+	againAt  time.Time    // since when
+	trail    trail        // the pairing log, kept beside the store
 	attempt  string       // the connect attempt the server is leading
 	logins   int          // login connections asked for so far, for the log
 	noted    atomic.Value // the attempt the log lines name (string)
@@ -146,6 +150,7 @@ func (s *Session) Close() {
 		s.note(evClosed, "login", strconv.Itoa(p.Login), "by", byShutdown)
 	}
 	s.ln.Disconnect()
+	s.trail.close()
 }
 
 // ----------------------------------------------------------------- state
@@ -258,13 +263,18 @@ func (s *Session) Handle(ev any) {
 		s.note(evCompleted, "login", login)
 		// The library replaces the login connection with the linked one.
 		s.note(evClosed, "login", login, "by", byCompletion)
-		s.pairing, s.pairFail, s.pending = nil, nil, nil
+		s.pairing, s.pairFail, s.pending, s.number, s.again = nil, nil, nil, nil, ""
 		s.setStop(link.NeverStopped, time.Time{}, "")
 		s.check(s.st.SetMeta(metaLinkedAt, contract.Time(s.now())))
 	case link.EvPairCodeRefresh:
 		s.onCodeRefresh(e.Manual)
 	case link.EvPairCodeEntered:
 		s.note(evCodeEntered, "login", s.loginOf(s.pairing), "stage", e.Stage)
+		if p := s.pairing; p != nil {
+			// WhatsApp passes this on only for the account the number
+			// belongs to; whether the link follows is watched from here.
+			p.Entered, p.Heard = s.now(), true
+		}
 	case link.EvLoginSignal:
 		if s.pairing != nil {
 			s.note(evSignal, "login", s.loginOf(s.pairing), "kind", e.Kind, "code", e.Code)
@@ -394,7 +404,17 @@ func (s *Session) onMessage(m link.Message) {
 func (s *Session) onCodeRefresh(manual bool) {
 	p := s.pairing
 	s.note(evRefreshAsked, "login", s.loginOf(p), "manual", strconv.FormatBool(manual))
-	if p == nil || manual || p.Expired(s.now()) {
+	if p == nil || p.Expired(s.now()) {
+		return
+	}
+	// The phone only asks for the account the number belongs to, and what
+	// was typed there was for the code before.
+	p.Heard, p.Entered = true, time.Time{}
+	if manual {
+		// The code shown is of no use any more and WhatsApp wants the next
+		// one asked for by the person: it is not shown as good, and the
+		// person is told and asked (see expirePairing).
+		p.ExpiresAt = s.now()
 		return
 	}
 	// The phone asked for a fresh code on the same login connection.  It
@@ -413,6 +433,7 @@ func (s *Session) onCodeRefresh(manual bool) {
 		s.mu.Lock()
 		if s.pairing == p {
 			p.Code = code
+			p.Renewed++
 		}
 		s.mu.Unlock()
 		s.note(evCodeIssued, "login", login, "valid_s", strconv.Itoa(int(p.ExpiresAt.Sub(s.now()).Round(time.Second)/time.Second)))
@@ -431,7 +452,7 @@ func (s *Session) onStopped(e link.EvStopped) {
 			s.note(evClosed, "login", strconv.Itoa(p.Login), "by", by)
 		}
 	}
-	s.pairing, s.pairFail, s.pending = nil, nil, nil
+	s.pairing, s.pairFail, s.pending, s.number, s.again = nil, nil, nil, nil, ""
 	s.setStop(e.Reason, e.Until, e.Detail)
 	if rules.WipesContent(e.Reason) {
 		s.check(s.st.WipeContent(context.Background()))
