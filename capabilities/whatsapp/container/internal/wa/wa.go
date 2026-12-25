@@ -322,6 +322,86 @@ func (l *Link) SendText(ctx context.Context, chat, text string, quote *link.Quot
 	return link.Sent{ID: string(resp.ID), Time: resp.Timestamp}, nil
 }
 
+// SendFile hands a picture or a file to WhatsApp, encrypted as every
+// attachment is, and sends the message that points to it.  Nothing is
+// sent when the file does not get there.
+func (l *Link) SendFile(ctx context.Context, chat string, file link.File, quote *link.Quote) (link.Sent, error) {
+	cli := l.client()
+	to, err := types.ParseJID(chat)
+	if err != nil {
+		return link.Sent{}, &link.Error{Code: link.ErrRefused, Detail: "not a chat id"}
+	}
+	if !cli.IsConnected() || !cli.IsLoggedIn() {
+		return link.Sent{}, &link.Error{Code: link.ErrNotConnected, Detail: "not connected"}
+	}
+	kind := whatsmeow.MediaDocument
+	if file.Kind == link.FilePicture {
+		kind = whatsmeow.MediaImage
+	}
+	up, err := cli.Upload(ctx, file.Data, kind)
+	if err != nil {
+		// Only what kind of failure it was: the rest of the text holds the
+		// address the file was sent to, with the key for it.
+		what, _, _ := strings.Cut(err.Error(), ": ")
+		l.log.Warnf("Upload of a file failed: %s", link.Scrub(what))
+		return link.Sent{}, &link.Error{Code: link.ErrUploadFailed, Detail: "the file could not be handed to WhatsApp"}
+	}
+	resp, err := cli.SendMessage(ctx, to, fileMessage(file, up, quote))
+	if err != nil {
+		return link.Sent{}, sendError(err)
+	}
+	return link.Sent{ID: string(resp.ID), Time: resp.Timestamp}, nil
+}
+
+// fileMessage is the message that points to an uploaded file.
+func fileMessage(file link.File, up whatsmeow.UploadResponse, quote *link.Quote) *waE2E.Message {
+	var ci *waE2E.ContextInfo
+	if quote != nil {
+		ci = &waE2E.ContextInfo{
+			StanzaID:      proto.String(quote.ID),
+			QuotedMessage: &waE2E.Message{Conversation: proto.String(quote.Text)},
+		}
+		if quote.Sender != "" {
+			ci.Participant = proto.String(quote.Sender)
+		}
+	}
+	var caption *string
+	if file.Caption != "" {
+		caption = proto.String(file.Caption)
+	}
+	if file.Kind == link.FilePicture {
+		img := &waE2E.ImageMessage{
+			Caption:       caption,
+			Mimetype:      proto.String(file.MimeType),
+			URL:           proto.String(up.URL),
+			DirectPath:    proto.String(up.DirectPath),
+			MediaKey:      up.MediaKey,
+			FileEncSHA256: up.FileEncSHA256,
+			FileSHA256:    up.FileSHA256,
+			FileLength:    proto.Uint64(up.FileLength),
+			JPEGThumbnail: file.Thumbnail,
+			ContextInfo:   ci,
+		}
+		if file.Width > 0 && file.Height > 0 {
+			img.Width, img.Height = proto.Uint32(uint32(file.Width)), proto.Uint32(uint32(file.Height))
+		}
+		return &waE2E.Message{ImageMessage: img}
+	}
+	return &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
+		Caption:       caption,
+		Mimetype:      proto.String(file.MimeType),
+		FileName:      proto.String(file.Name),
+		Title:         proto.String(file.Name),
+		URL:           proto.String(up.URL),
+		DirectPath:    proto.String(up.DirectPath),
+		MediaKey:      up.MediaKey,
+		FileEncSHA256: up.FileEncSHA256,
+		FileSHA256:    up.FileSHA256,
+		FileLength:    proto.Uint64(up.FileLength),
+		ContextInfo:   ci,
+	}}
+}
+
 // sendError turns what the library answers into a link.Error.
 func sendError(err error) error {
 	var disconnected *whatsmeow.DisconnectedError

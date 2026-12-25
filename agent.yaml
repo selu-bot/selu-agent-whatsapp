@@ -4,8 +4,8 @@ description: Reads your WhatsApp chats, tells you what matters, and answers for 
 long_description: >
   Links your Selu to your own WhatsApp account the way WhatsApp Web does.
   Your Selu then sees new messages in your direct chats and group messages
-  that mention you, can read a chat on request, and can send a reply once
-  you have agreed. It never starts a chat, never posts a status and never
+  that mention you, can read a chat on request, and can send a reply, a
+  picture or a file once you have agreed. It never starts a chat, never posts a status and never
   marks anything as read. This is not an official WhatsApp feature: it uses
   an unofficial route that breaks WhatsApp's terms and carries a small risk
   of a ban. You are told the details before you link.

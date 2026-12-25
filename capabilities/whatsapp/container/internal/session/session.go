@@ -17,6 +17,7 @@ import (
 	"selu-agent-whatsapp/internal/config"
 	"selu-agent-whatsapp/internal/contract"
 	"selu-agent-whatsapp/internal/link"
+	"selu-agent-whatsapp/internal/media"
 	"selu-agent-whatsapp/internal/rules"
 	"selu-agent-whatsapp/internal/store"
 )
@@ -70,6 +71,7 @@ type Session struct {
 	now func() time.Time
 
 	linkMu   sync.Mutex // one LinkStart at a time
+	files    sync.Mutex // one file is made ready and sent at a time
 	mu       sync.Mutex
 	co       *rules.Coalescer
 	pairing  *rules.Pairing
@@ -973,6 +975,31 @@ type SendArgs struct {
 
 // Send sends a text with one of the two send tools.
 func (s *Session) Send(ctx context.Context, tool string, a SendArgs) (map[string]any, error) {
+	return s.send(ctx, tool, a, nil)
+}
+
+// FileArgs is the file of a file tool, as the server handed it over.
+type FileArgs struct {
+	Data       []byte
+	Filename   string
+	MimeType   string
+	AsDocument bool
+}
+
+// SendFile sends a picture or a file, with a.Text as the text shown with
+// it, under the rules of the text tools.  A picture WhatsApp does not show
+// everywhere is turned into JPEG first.
+func (s *Session) SendFile(ctx context.Context, tool string, a SendArgs, f FileArgs) (map[string]any, error) {
+	if !rules.SendsFile(tool) {
+		return nil, contract.Fail("unknown_tool", "This tool does not send files.")
+	}
+	return s.send(ctx, tool, a, &f)
+}
+
+func (s *Session) send(ctx context.Context, tool string, a SendArgs, in *FileArgs) (map[string]any, error) {
+	if (in != nil) != rules.SendsFile(tool) {
+		return nil, contract.Fail("unknown_tool", "This tool does not send that.")
+	}
 	if err := s.usable(); err != nil {
 		return nil, err
 	}
@@ -999,13 +1026,29 @@ func (s *Session) Send(ctx context.Context, tool string, a SendArgs) (map[string
 	if _, fail := rules.CheckSend(req, probe, s.cfg); fail != nil {
 		return nil, fail
 	}
+	// The file is made ready before WhatsApp is asked for anything: one
+	// that can't go out never opens a connection.  One file at a time, so
+	// that two large ones are never held in memory together.
+	var file *link.File
+	var prepared media.Out
+	if in != nil {
+		s.files.Lock()
+		defer s.files.Unlock()
+		var fail *contract.Failure
+		prepared, fail = media.Prepare(media.In{Data: in.Data, Filename: in.Filename, MimeType: in.MimeType}, in.AsDocument,
+			media.Limits{MaxBytes: s.cfg.MaxFileBytes, MaxDecodeBytes: s.cfg.MaxDecodeBytes})
+		if fail != nil {
+			return nil, fail
+		}
+		file = &prepared.File
+	}
 	if !s.connect(ctx, s.cfg.ConnectWait) {
 		if err := s.usable(); err != nil {
 			return nil, err
 		}
 		return nil, contract.Fail("whatsapp_unreachable", "WhatsApp could not be reached. Nothing was sent. Try again later.")
 	}
-	if tool == rules.ToolSendGroup {
+	if tool == rules.ToolSendGroup || tool == rules.ToolSendFileGroup {
 		if g, err := s.ln.Group(ctx, req.ChatID); err == nil {
 			facts.Group, facts.GroupKnown = g, true
 		}
@@ -1019,7 +1062,14 @@ func (s *Session) Send(ctx context.Context, tool string, a SendArgs) (map[string
 		quote = &link.Quote{ID: replied.ID, Sender: replied.Sender, Text: replied.Text}
 	}
 	text := strings.TrimSpace(a.Text)
-	sent, err := s.ln.SendText(ctx, chat, text, quote)
+	var sent link.Sent
+	var err error
+	if file != nil {
+		file.Caption = text
+		sent, err = s.ln.SendFile(ctx, chat, *file, quote)
+	} else {
+		sent, err = s.ln.SendText(ctx, chat, text, quote)
+	}
 	if err != nil {
 		var le *link.Error
 		if !errors.As(err, &le) {
@@ -1036,11 +1086,18 @@ func (s *Session) Send(ctx context.Context, tool string, a SendArgs) (map[string
 	if sent.Time.IsZero() {
 		sent.Time = now
 	}
+	shownAs := ""
+	if file != nil {
+		shownAs = "document"
+		if file.Kind == link.FilePicture {
+			shownAs = "image"
+		}
+	}
 	s.mu.Lock()
 	s.check(s.st.RecordSend(chat, sent.ID, now))
 	s.check(s.st.NoteChat(chat, string(link.KindOf(chat)), ""))
 	s.check(s.st.TouchChat(chat, sent.Time, false))
-	_, err = s.st.AddMessage(store.Message{Chat: chat, ID: sent.ID, FromMe: true, Time: sent.Time, Text: text, State: store.Kept})
+	_, err = s.st.AddMessage(store.Message{Chat: chat, ID: sent.ID, FromMe: true, Time: sent.Time, Text: text, Media: shownAs, State: store.Kept})
 	s.check(err)
 	s.check(s.st.SetState(chat, nil, store.Seen))
 	s.co.Drop(chat)
@@ -1048,7 +1105,7 @@ func (s *Session) Send(ctx context.Context, tool string, a SendArgs) (map[string
 
 	ref := rules.Ref(chat, sent.ID)
 	name := s.chatName(chat)
-	return map[string]any{
+	out := map[string]any{
 		"sent":                true,
 		"message":             ref,
 		"sent_to":             name,
@@ -1058,7 +1115,22 @@ func (s *Session) Send(ctx context.Context, tool string, a SendArgs) (map[string
 			"tool": "delete_sent_message",
 			"args": map[string]any{"message": ref},
 		},
-	}, nil
+	}
+	if file != nil {
+		as := "file"
+		if file.Kind == link.FilePicture {
+			as = "picture"
+		}
+		info := map[string]any{"sent_as": as, "name": file.Name, "mime_type": file.MimeType, "size_bytes": len(file.Data)}
+		if prepared.ConvertedFrom != "" {
+			info["converted_from"] = prepared.ConvertedFrom
+		}
+		if prepared.Note != "" {
+			info["note"] = prepared.Note
+		}
+		out["file"] = info
+	}
+	return out, nil
 }
 
 // DeleteSent deletes a message the skill sent, for everyone.  It can't

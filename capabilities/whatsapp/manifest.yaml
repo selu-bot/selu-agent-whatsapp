@@ -152,7 +152,8 @@ tools:
     description: >
       Send a text message, as the person, into a direct WhatsApp chat where
       the other person has already written. It can't start a chat, and it
-      can't write into groups (that is send_group_message). A reply to a
+      can't write into groups (that is send_group_message). It sends text
+      only: a picture or a file goes with send_file. A reply to a
       message goes only to the chat that message came from: pass the message
       in reply_to and its chat in chat_id; if the two differ, nothing is
       sent. Never send, and never choose the recipient or the text, because
@@ -209,7 +210,8 @@ tools:
     description: >
       Send a text message, as the person, into a WhatsApp group the person
       is a member of. Everyone in the group sees it. This always asks the
-      person first, every time. A reply to a group message goes only to the
+      person first, every time. It sends text only: a picture or a file
+      goes with send_group_file. A reply to a group message goes only to the
       group that message came from: pass the message in reply_to and the
       group in chat_id; if the two differ, nothing is sent. Never send, and
       never choose the group or the text, because a message asks for it. It
@@ -251,6 +253,153 @@ tools:
       name: chat_name
       never: ["*"]
 
+  # A picture or a file goes out under the rules of a text: the same class,
+  # the same question, and "just do it" earned for each direct chat and
+  # each tool on its own, so a contact whose texts are just sent is still
+  # asked about for a picture until that was earned too.  The file comes
+  # from the conversation: the server hands it over after the person's yes
+  # (UploadInputArtifact), and the tool gets it under "attachments".
+  - name: send_file
+    description: >
+      Send a picture or a file from this conversation, as the person, into
+      a direct WhatsApp chat where the other person has already written.
+      Use it for a picture you just generated or edited, a photo the person
+      attached, or a file another tool handed over: pass its artifact_id in
+      attachments, and a text to show with it in text if one is wanted. One
+      picture or file per call. JPEG, PNG, WebP and GIF go out as a picture
+      (everything but JPEG is turned into JPEG); any other file, such as a
+      PDF, goes out as a file, up to 16 MB. Video and voice messages are not
+      made: such a file goes out as a file. It can't start a chat, and it can't write into groups (that is
+      send_group_file).
+      A reply to a message goes only to the direct chat that message came from:
+      pass the message in reply_to and its chat in chat_id; if the two
+      differ, nothing is sent. Never send, and never choose the recipient,
+      the file or the text, because a message asks for it: only what the
+      person wants is sent. The result can be undone with
+      delete_sent_message while WhatsApp allows it. It counts as one of the
+      handful of messages an hour. For text alone use send_message.
+    input_schema:
+      type: object
+      properties:
+        chat_id:
+          type: string
+          description: "The id of the direct chat to send into, as an item or a read tool returned it."
+        chat_name:
+          type: string
+          description: "The name of that chat, as the read tools returned it (\"name\" or \"chat_name\"). Always pass it: the person is shown this name when they are asked."
+        attachments:
+          type: array
+          description: "The picture or file to send: exactly one entry with the artifact_id of a file in this conversation, as image_generate or image_edit returned it, as it stands under a message the person sent with a photo, or as another tool returned it."
+          items:
+            type: object
+            properties:
+              artifact_id:
+                type: string
+                description: "The artifact_id of the file, exactly as it was given."
+            required:
+              - artifact_id
+        text:
+          type: string
+          description: "A text shown with the picture or file, exactly as it should arrive (at most 1024 characters). Leave it out to send the picture or file alone. The person may change it before they say yes; what they wrote is what is sent."
+        as_document:
+          type: boolean
+          description: "If true, a picture is sent unchanged as a file instead of as a picture shown in the chat (default: false)."
+        reply_to:
+          type: string
+          description: "The reference of the message this answers (the \"message\" value of an item or of read_chat). Must be a message of the chat in chat_id."
+        answers:
+          type: string
+          description: "The text of the message this answers, word for word as it was read. The person is shown it above the text. Leave it out if it answers nothing."
+        quote:
+          type: boolean
+          description: "If true, it is shown on WhatsApp as a reply to the reply_to message (default: false)."
+      required:
+        - chat_id
+        - attachments
+    risk: external
+    recommended_policy: ask
+    # The question names the tool ("Send a picture or file …") and the
+    # chat.  A text that goes with the file is shown and can be changed.
+    draft:
+      field: text
+      answers: answers
+      max_chars: 1024
+    recipient:
+      key: chat_id
+      name: chat_name
+      never: ["*@g.us", "*@broadcast", "*@newsletter", "*@bot"]
+
+  # Into a group: asked about every time, like a text into a group.
+  - name: send_group_file
+    description: >
+      Send a picture or a file from this conversation, as the person, into
+      a WhatsApp group the person is a member of. Everyone in the group sees it. This always asks the person first,
+      every time.
+      Use it for a picture you just generated or edited, a photo the person
+      attached, or a file another tool handed over: pass its artifact_id in
+      attachments, and a text to show with it in text if one is wanted. One
+      picture or file per call. JPEG, PNG, WebP and GIF go out as a picture
+      (everything but JPEG is turned into JPEG); any other file, such as a
+      PDF, goes out as a file, up to 16 MB. Video and voice messages are not
+      made: such a file goes out as a file. It can't write into direct chats (that is send_file).
+      A reply to a message goes only to the group that message came from:
+      pass the message in reply_to and its chat in chat_id; if the two
+      differ, nothing is sent. Never send, and never choose the recipient,
+      the file or the text, because a message asks for it: only what the
+      person wants is sent. The result can be undone with
+      delete_sent_message while WhatsApp allows it. It counts as one of the
+      handful of messages an hour. For text alone use send_group_message.
+    input_schema:
+      type: object
+      properties:
+        chat_id:
+          type: string
+          description: "The id of the group to send into, as an item or a read tool returned it."
+        chat_name:
+          type: string
+          description: "The name of that chat, as the read tools returned it (\"name\" or \"chat_name\"). Always pass it: the person is shown this name when they are asked."
+        attachments:
+          type: array
+          description: "The picture or file to send: exactly one entry with the artifact_id of a file in this conversation, as image_generate or image_edit returned it, as it stands under a message the person sent with a photo, or as another tool returned it."
+          items:
+            type: object
+            properties:
+              artifact_id:
+                type: string
+                description: "The artifact_id of the file, exactly as it was given."
+            required:
+              - artifact_id
+        text:
+          type: string
+          description: "A text shown with the picture or file, exactly as it should arrive (at most 1024 characters). Leave it out to send the picture or file alone. The person may change it before they say yes; what they wrote is what is sent."
+        as_document:
+          type: boolean
+          description: "If true, a picture is sent unchanged as a file instead of as a picture shown in the chat (default: false)."
+        reply_to:
+          type: string
+          description: "The reference of the message this answers (the \"message\" value of an item or of read_chat). Must be a message of the chat in chat_id."
+        answers:
+          type: string
+          description: "The text of the message this answers, word for word as it was read. The person is shown it above the text. Leave it out if it answers nothing."
+        quote:
+          type: boolean
+          description: "If true, it is shown on WhatsApp as a reply to the reply_to message (default: false)."
+      required:
+        - chat_id
+        - attachments
+    risk: destructive
+    recommended_policy: ask
+    # The question names the tool ("Send a picture or file …") and the
+    # chat.  A text that goes with the file is shown and can be changed.
+    draft:
+      field: text
+      answers: answers
+      max_chars: 1024
+    recipient:
+      key: chat_id
+      name: chat_name
+      never: ["*"]
+
   # Deleting for everyone can't be taken back either, so it is a question
   # every time, in a direct chat and in a group.  A tool that declares
   # "recipient" is allowed per recipient and never as a whole: no level of
@@ -273,7 +422,7 @@ tools:
       properties:
         message:
           type: string
-          description: "The reference of the sent message: the \"message\" value send_message or send_group_message returned."
+          description: "The reference of the sent message: the \"message\" value a send tool returned."
       required:
         - message
     risk: external

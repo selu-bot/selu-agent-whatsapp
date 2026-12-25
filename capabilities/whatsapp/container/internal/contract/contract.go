@@ -60,6 +60,21 @@
 // asks for it whatever is set: its key is the message (DeleteArgument) and
 // every key is ruled out, so it asks every time and earns nothing.
 //
+// # A file from the conversation
+//
+// A tool takes a file of the conversation through the argument
+// "attachments" (FileArgument), a list of { "artifact_id": … }: the id the
+// model saw when a picture was generated, when the person sent one, or
+// when another skill handed over a file.  After the person's yes and just
+// before the call, the server sends the file's bytes with the RPC
+// UploadInputArtifact and replaces the entry by
+//
+//	{ "capability_artifact_id": "<what the upload answered>",
+//	  "filename": …, "mime_type": …, "size_bytes": … }
+//
+// A server from before that hand-over existed passes "artifact_id" on as
+// it came; the skill then says that the Selu is too old and sends nothing.
+//
 // The top-level result keys "needs_connecting", "recipient" and
 // "changed_by_the_user" are the server's; no result uses them otherwise.
 package contract
@@ -341,6 +356,10 @@ const (
 	// DeleteArgument is the argument of delete_sent_message that names the
 	// message; the manifest declares it as that tool's recipient key.
 	DeleteArgument = "message"
+	// FileArgument is the argument of a file tool that names the file.  The
+	// name is the server's: it hands over the files listed under it (see
+	// "A file from the conversation" above).
+	FileArgument = "attachments"
 	// RecipientKey is the reserved top-level key of a send result.
 	RecipientKey = "recipient"
 )

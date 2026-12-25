@@ -18,6 +18,13 @@ type SentMessage struct {
 	Quote      *link.Quote
 }
 
+// SentFile is one call of SendFile.
+type SentFile struct {
+	Chat  string
+	File  link.File
+	Quote *link.Quote
+}
+
 // Fake implements link.Link.
 type Fake struct {
 	mu      sync.Mutex
@@ -49,6 +56,7 @@ type Fake struct {
 	Disconnects  int
 	PairCalls    []string // "phone|device|fresh"
 	Sent         []SentMessage
+	Files        []SentFile
 	Revoked      []string // "chat/id"
 	Unlinks      int
 	GroupLookups int
@@ -187,6 +195,17 @@ func (f *Fake) SendText(_ context.Context, chat, text string, quote *link.Quote)
 		return link.Sent{}, f.SendErr
 	}
 	f.Sent = append(f.Sent, SentMessage{Chat: chat, Text: text, Quote: quote})
+	f.nextID++
+	return link.Sent{ID: fmt.Sprintf("SENT%d", f.nextID), Time: time.Time{}}, nil
+}
+
+func (f *Fake) SendFile(_ context.Context, chat string, file link.File, quote *link.Quote) (link.Sent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.SendErr != nil {
+		return link.Sent{}, f.SendErr
+	}
+	f.Files = append(f.Files, SentFile{Chat: chat, File: file, Quote: quote})
 	f.nextID++
 	return link.Sent{ID: fmt.Sprintf("SENT%d", f.nextID), Time: time.Time{}}, nil
 }

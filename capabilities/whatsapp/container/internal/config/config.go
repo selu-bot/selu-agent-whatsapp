@@ -50,6 +50,19 @@ type Config struct {
 	// Longest text a send tool accepts.
 	MaxTextLen int // WA_MAX_TEXT_LEN, default 4096
 
+	// Longest text sent with a picture or a file.  WhatsApp cuts a caption
+	// at about this length.
+	MaxCaptionLen int // WA_MAX_CAPTION_LEN, default 1024
+
+	// The largest picture or file that is sent.  WhatsApp takes pictures up
+	// to 16 MB; the container holds a file in memory while it is encrypted,
+	// so the same limit goes for other files.
+	MaxFileBytes int // WA_MAX_FILE_MB, default 16
+
+	// How much memory a picture may take while it is turned into JPEG:
+	// 48 MB is a picture of 12 megapixels.
+	MaxDecodeBytes int // WA_MAX_PICTURE_DECODE_MB, default 48
+
 	// Whether group messages that neither mention nor answer the person are
 	// kept in the store, so a group can be read on request.  They are never
 	// reported either way.
@@ -78,6 +91,9 @@ func Default() Config {
 		DeviceName:         "Chrome (Linux)",
 		ExcerptLen:         160,
 		MaxTextLen:         4096,
+		MaxCaptionLen:      1024,
+		MaxFileBytes:       16 << 20,
+		MaxDecodeBytes:     48 << 20,
 		StoreGroupMessages: true,
 		ConnectWait:        20 * time.Second,
 		PairWait:           22 * time.Second,
@@ -99,6 +115,9 @@ func FromEnv() Config {
 	}
 	c.ExcerptLen = number("WA_EXCERPT_LEN", c.ExcerptLen)
 	c.MaxTextLen = number("WA_MAX_TEXT_LEN", c.MaxTextLen)
+	c.MaxCaptionLen = number("WA_MAX_CAPTION_LEN", c.MaxCaptionLen)
+	c.MaxFileBytes = number("WA_MAX_FILE_MB", c.MaxFileBytes>>20) << 20
+	c.MaxDecodeBytes = number("WA_MAX_PICTURE_DECODE_MB", c.MaxDecodeBytes>>20) << 20
 	c.StoreGroupMessages = flag("WA_STORE_GROUP_MESSAGES", c.StoreGroupMessages)
 	c.ConnectWait = seconds("WA_CONNECT_WAIT_S", c.ConnectWait)
 	c.PairWait = seconds("WA_PAIR_WAIT_S", c.PairWait)

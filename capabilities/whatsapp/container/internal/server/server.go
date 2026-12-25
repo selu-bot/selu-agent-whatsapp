@@ -32,6 +32,8 @@ type Server struct {
 	newLink LinkFactory
 	now     func() time.Time
 
+	uploads uploads
+
 	mu      sync.Mutex
 	owner   contract.Store
 	session *session.Session
@@ -42,7 +44,8 @@ type Server struct {
 
 // New returns a Server.
 func New(cfg config.Config, newLink LinkFactory) *Server {
-	return &Server{cfg: cfg, newLink: newLink, now: time.Now, closing: make(chan struct{})}
+	return &Server{cfg: cfg, newLink: newLink, now: time.Now, closing: make(chan struct{}),
+		uploads: uploads{max: cfg.MaxFileBytes, now: time.Now}}
 }
 
 // Close ends every stream, disconnects the link and closes the store.
@@ -165,7 +168,8 @@ func decode(raw []byte) (map[string]any, bool) {
 var Tools = []string{
 	"about",
 	"watch_messages", "get_message", "read_chat", "list_chats", "find_chat", "describe_chat",
-	rules.ToolSendDirect, rules.ToolSendGroup, "delete_sent_message",
+	rules.ToolSendDirect, rules.ToolSendGroup, rules.ToolSendFileDirect, rules.ToolSendFileGroup,
+	"delete_sent_message",
 }
 
 // about answers without a store and without an account: what the skill is
@@ -205,6 +209,16 @@ func (s *Server) call(ctx context.Context, tool string, a args, contextJSON []by
 	if err != nil {
 		return nil, err
 	}
+	// The file of a file tool is taken off the shelf whatever comes of the
+	// call: it is sent once or not at all.
+	var file session.FileArgs
+	if rules.SendsFile(tool) {
+		up, fail := s.uploads.take(a[contract.FileArgument])
+		if fail != nil {
+			return nil, fail
+		}
+		file = session.FileArgs{Data: up.data, Filename: up.filename, MimeType: up.mimeType, AsDocument: a.flag("as_document")}
+	}
 	switch tool {
 	case contract.ConnectTool:
 		return sess.Link(ctx, contract.ReadConnectCall(a))
@@ -227,6 +241,13 @@ func (s *Server) call(ctx context.Context, tool string, a args, contextJSON []by
 			ReplyTo: a.text("reply_to"),
 			Quote:   a.flag("quote"),
 		})
+	case rules.ToolSendFileDirect, rules.ToolSendFileGroup:
+		return sess.SendFile(ctx, tool, session.SendArgs{
+			ChatID:  a.text(contract.RecipientArgument),
+			Text:    a.text(contract.DraftArgument),
+			ReplyTo: a.text("reply_to"),
+			Quote:   a.flag("quote"),
+		}, file)
 	case "delete_sent_message":
 		return sess.DeleteSent(ctx, a.text(contract.DeleteArgument))
 	}

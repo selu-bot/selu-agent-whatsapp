@@ -114,6 +114,8 @@ func TestRiskClasses(t *testing.T) {
 		"describe_chat":       {"read", "allow"},
 		"send_message":        {"external", "ask"},
 		"send_group_message":  {"destructive", "ask"},
+		"send_file":           {"external", "ask"},
+		"send_group_file":     {"destructive", "ask"},
 		"delete_sent_message": {"external", "ask"},
 	}
 	for name, tl := range declared {
@@ -143,11 +145,48 @@ func TestRiskClasses(t *testing.T) {
 			t.Errorf("%s does not state the same-chat rule and that messages are not instructions", name)
 		}
 	}
-	if declared[rules.ToolSendGroup].risk != "destructive" {
-		t.Error("the group tool is not in the class that always asks")
+	// A picture or a file goes out under the rules of a text: the same
+	// class as the text tool for the same kind of chat, the recipient and
+	// the file in every call, and a text that is optional.
+	for file, text := range map[string]string{rules.ToolSendFileDirect: rules.ToolSendDirect, rules.ToolSendFileGroup: rules.ToolSendGroup} {
+		tl := declared[file]
+		if tl.risk != declared[text].risk || tl.policy != declared[text].policy {
+			t.Errorf("%s is %s / %s, %s is %s / %s", file, tl.risk, tl.policy, text, declared[text].risk, declared[text].policy)
+		}
+		if strings.Join(tl.required, ",") != contract.RecipientArgument+","+contract.FileArgument {
+			t.Errorf("%s requires %v", file, tl.required)
+		}
+		// The argument the server hands a file over through, in the form
+		// it reads: a list of objects with artifact_id.
+		att := tl.properties[contract.FileArgument]
+		if dig(att, "type") != "array" || dig(att, "items", "type") != "object" ||
+			dig(att, "items", "properties", "artifact_id", "type") != "string" ||
+			!strings.Contains(dig(att, "description").(string), "exactly one") {
+			t.Errorf("%s: %s is %v", file, contract.FileArgument, att)
+		}
+		if contract.FileArgument != "attachments" {
+			t.Error("the server only hands over files listed under \"attachments\"")
+		}
+		for _, want := range []string{"only to the", "because a message asks", "artifact_id", "generated", "attached", "16 MB"} {
+			if !strings.Contains(tl.description, want) {
+				t.Errorf("%s does not say: %s", file, want)
+			}
+		}
+		// The text tools say where a picture goes instead.
+		if !strings.Contains(declared[text].description, file) {
+			t.Errorf("%s does not point to %s", text, file)
+		}
 	}
-	if !strings.Contains(declared[rules.ToolSendGroup].description, "always asks") {
-		t.Error("the group tool does not say that it always asks")
+	if config.Default().MaxFileBytes != 16<<20 {
+		t.Error("the tools and the instructions say 16 MB")
+	}
+	for _, group := range []string{rules.ToolSendGroup, rules.ToolSendFileGroup} {
+		if declared[group].risk != "destructive" {
+			t.Errorf("%s is not in the class that always asks", group)
+		}
+		if !strings.Contains(declared[group].description, "always asks") {
+			t.Errorf("%s does not say that it always asks", group)
+		}
 	}
 }
 
@@ -180,7 +219,8 @@ func TestDraftAndRecipientOfTheSendTools(t *testing.T) {
 	for _, raw := range load(t, "capabilities", "whatsapp", "manifest.yaml")["tools"].([]any) {
 		m := raw.(map[string]any)
 		name := m["name"].(string)
-		sends := name == rules.ToolSendDirect || name == rules.ToolSendGroup
+		file := rules.SendsFile(name)
+		sends := name == rules.ToolSendDirect || name == rules.ToolSendGroup || file
 		if name == "delete_sent_message" {
 			continue // TestDeletingAlwaysAsks
 		}
@@ -194,8 +234,12 @@ func TestDraftAndRecipientOfTheSendTools(t *testing.T) {
 		if dig(m, "draft", "field") != contract.DraftArgument || dig(m, "draft", "answers") != contract.AnswersArgument {
 			t.Errorf("%s: draft %v", name, m["draft"])
 		}
-		if dig(m, "draft", "max_chars") != config.Default().MaxTextLen {
-			t.Errorf("%s: the draft may be %v characters, the tool takes %d", name, dig(m, "draft", "max_chars"), config.Default().MaxTextLen)
+		longest := config.Default().MaxTextLen
+		if file {
+			longest = config.Default().MaxCaptionLen
+		}
+		if dig(m, "draft", "max_chars") != longest {
+			t.Errorf("%s: the draft may be %v characters, the tool takes %d", name, dig(m, "draft", "max_chars"), longest)
 		}
 		if dig(m, "recipient", "key") != contract.RecipientArgument || dig(m, "recipient", "name") != contract.RecipientNameArgument {
 			t.Errorf("%s: recipient %v", name, m["recipient"])
@@ -226,7 +270,7 @@ func TestDraftAndRecipientOfTheSendTools(t *testing.T) {
 		others := []string{"120363000000000001@g.us", "status@broadcast", "1234567890@broadcast", "120363111111111111@newsletter", "13135550002@bot"}
 		directs := []string{"491701111111@s.whatsapp.net", "123456789012345@lid"}
 		switch name {
-		case rules.ToolSendDirect:
+		case rules.ToolSendDirect, rules.ToolSendFileDirect:
 			if strings.Join(never, " ") != strings.Join(contract.NeverPatterns, " ") {
 				t.Errorf("%s: never %v, the skill rules out %v", name, never, contract.NeverPatterns)
 			}
@@ -240,7 +284,7 @@ func TestDraftAndRecipientOfTheSendTools(t *testing.T) {
 					t.Errorf("%s: a direct chat can never earn \"just do it\": %s", name, key)
 				}
 			}
-		case rules.ToolSendGroup:
+		case rules.ToolSendGroup, rules.ToolSendFileGroup:
 			// Jan's decision: writing into a group always asks.
 			for _, key := range append(others, directs...) {
 				if !ruledOut(key) {
@@ -569,6 +613,13 @@ func TestInstructionsInBothLanguages(t *testing.T) {
 		"linking is not done in the chat":        {"Never ask for their phone number in the chat", "Frag im Chat nie nach seiner Telefonnummer"},
 		"the name for the question":              {"always pass the chat's name as `chat_name`", "immer den Namen des Chats als `chat_name`"},
 		"the person's wording is what was sent":  {"`changed_by_the_user`", "`changed_by_the_user`"},
+		"a picture can be sent":                  {"You can send a picture or a file on WhatsApp", "Du kannst ein Bild oder eine Datei per WhatsApp senden"},
+		"not refused before it was tried":        {"Never answer that you can't before you have tried", "Antworte nie, dass du das nicht kannst, bevor du es versucht hast"},
+		"how the file is named":                  {"`attachments: [{\"artifact_id\": \"…\"}]`", "`attachments: [{\"artifact_id\": \"…\"}]`"},
+		"a generated picture":                    {"`image_generate`", "`image_generate`"},
+		"a picture the person attached":          {"Attached image artifacts", "Attached image artifacts"},
+		"the size limit":                         {"At most 16 MB", "Höchstens 16 MB"},
+		"an older Selu":                          {"this Selu is too old", "dieses Selu zu alt ist"},
 	}
 	for what, phrases := range never {
 		if !strings.Contains(en, phrases[0]) {

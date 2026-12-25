@@ -5,7 +5,8 @@ agent:
     Verknüpft dein Selu mit deinem eigenen WhatsApp-Konto, so wie WhatsApp
     Web es tut. Dein Selu sieht dann neue Nachrichten in deinen Einzelchats
     und Gruppennachrichten, in denen du erwähnt wirst, kann auf Wunsch einen
-    Chat lesen und eine Antwort senden, sobald du zugestimmt hast. Es beginnt
+    Chat lesen und eine Antwort, ein Bild oder eine Datei senden, sobald du
+    zugestimmt hast. Es beginnt
     nie einen Chat, postet nie einen Status und markiert nie etwas als
     gelesen. Das ist keine offizielle WhatsApp-Funktion: Sie nutzt einen
     inoffiziellen Weg, der gegen die Nutzungsbedingungen von WhatsApp
@@ -59,6 +60,18 @@ capabilities:
         input:
           text:
             description: Die Nachricht
+      send_file:
+        display_name: Bild oder Datei senden
+        description: Sendet ein Bild oder eine Datei aus der Unterhaltung in einen Einzelchat, in dem die andere Person schon geschrieben hat.
+        input:
+          text:
+            description: Text dazu
+      send_group_file:
+        display_name: Bild oder Datei an eine Gruppe senden
+        description: Sendet ein Bild oder eine Datei aus der Unterhaltung in eine Gruppe, in der du Mitglied bist. Fragt immer vorher.
+        input:
+          text:
+            description: Text dazu
       delete_sent_message:
         display_name: Gesendete Nachricht löschen
         description: Löscht eine Nachricht, die dieser Skill gesendet hat, für alle. Fragt immer vorher.
@@ -73,6 +86,14 @@ approval:
       label: WhatsApp-Nachricht an eine Gruppe senden
       message: Ich möchte diese Nachricht für dich in eine WhatsApp-Gruppe senden. Alle in der Gruppe sehen sie.
       done: "An eine WhatsApp-Gruppe gesendet: „{{text}}“"
+    whatsapp__send_file:
+      label: Bild oder Datei per WhatsApp senden
+      message: Ich möchte dieses Bild oder diese Datei für dich per WhatsApp senden.
+      done: Ein Bild oder eine Datei per WhatsApp gesendet
+    whatsapp__send_group_file:
+      label: Bild oder Datei an eine WhatsApp-Gruppe senden
+      message: Ich möchte dieses Bild oder diese Datei für dich in eine WhatsApp-Gruppe senden. Alle in der Gruppe sehen es.
+      done: Ein Bild oder eine Datei an eine WhatsApp-Gruppe gesendet
     whatsapp__delete_sent_message:
       label: WhatsApp-Nachricht löschen
       message: Ich möchte diese WhatsApp-Nachricht für alle löschen.

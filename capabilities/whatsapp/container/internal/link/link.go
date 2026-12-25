@@ -174,6 +174,24 @@ type Sent struct {
 	Time time.Time
 }
 
+// How a file goes out.
+const (
+	FilePicture  = "picture"  // shown in the chat as a picture
+	FileDocument = "document" // a file the other side opens or saves
+)
+
+// File is a picture or a file to send.
+type File struct {
+	Kind     string // FilePicture or FileDocument
+	Data     []byte
+	MimeType string
+	Name     string // the file's name; shown for a document
+	Caption  string // text shown with it, optional
+	// For a picture: its size and a small JPEG preview, where known.
+	Width, Height int
+	Thumbnail     []byte
+}
+
 // Error is a failure of the link with a stable code.  Detail is for the
 // log: it never holds a phone number, a pairing code or a name.
 type Error struct {
@@ -202,6 +220,7 @@ const (
 	ErrNotLinked        = "not_linked"
 	ErrRevokeTooLate    = "revoke_too_late"
 	ErrGroupUnreachable = "group_unreachable"
+	ErrUploadFailed     = "upload_failed" // the file did not reach WhatsApp; no message was sent
 )
 
 // Scrub makes a text of the library fit for the log: every run of five or
@@ -249,6 +268,9 @@ type Link interface {
 	Unlink(ctx context.Context) (remote bool, err error)
 	// SendText sends a text into a chat.
 	SendText(ctx context.Context, chat, text string, quote *Quote) (Sent, error)
+	// SendFile hands a picture or a file to WhatsApp and sends it into a
+	// chat.  An ErrUploadFailed means no message went out.
+	SendFile(ctx context.Context, chat string, file File, quote *Quote) (Sent, error)
 	// Revoke deletes one of the person's own messages for everyone.
 	Revoke(ctx context.Context, chat, id string) error
 	// ChatState reports whether the person muted or archived the chat.

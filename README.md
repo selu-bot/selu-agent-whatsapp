@@ -1,10 +1,10 @@
 # WhatsApp skill for Selu
 
-Links a person's own WhatsApp account to their Selu as a linked device, the way WhatsApp Web does. The Selu then sees new messages, can read a chat on request, and can send a text reply after the person has said yes.
+Links a person's own WhatsApp account to their Selu as a linked device, the way WhatsApp Web does. The Selu then sees new messages, can read a chat on request, and can send a text reply, a picture or a file after the person has said yes.
 
 **This is not an official WhatsApp integration.** It uses the unofficial linked-device route through [whatsmeow](https://github.com/tulir/whatsmeow). That breaks WhatsApp's terms of service and carries a small but real risk that WhatsApp restricts or bans the account. Every person is told so before they link.
 
-**Status: released, never linked.** The skill is wired to the Selu server's contract for skills that keep a link of their own (private store, one container per person, connect step, "needs connecting again", editable draft, "just do it" per recipient) and was run inside a local Selu with a stand-in in place of WhatsApp. Nothing in this repository has been tested against real WhatsApp: no account was linked and WhatsApp's servers were never contacted. What only a first real link can tell is listed under "Not yet known".
+**Status: linked and in use for text since 24 December 2026; sending a picture or a file (0.1.8) is built and tested against the stand-in only.** The skill is wired to the Selu server's contract for skills that keep a link of their own (private store, one container per person, connect step, "needs connecting again", editable draft, "just do it" per recipient) and was run inside a local Selu with a stand-in in place of WhatsApp. The tests in this repository never contact WhatsApp. What only real use can tell is listed under "Not yet known"; the points there were not gone through one by one after the first link.
 
 ## What it does
 
@@ -15,6 +15,7 @@ Links a person's own WhatsApp account to their Selu as a linked device, the way 
 | **Tells** | One item per burst in a chat, with sender, chat, time and a short excerpt. The full text is fetched on demand. If the person reads or answers on the phone before the burst is reported, nothing is reported. |
 | **Reads on request** | A chat, the list of recent chats, a contact or chat by name or number. The last 14 days are kept. |
 | **Sends** | A text into a direct chat where the other person has already written (asks first), or into a group the person is a member of (asks every time, and can never be switched to "just do it"). A reply goes only to the chat its message came from. At most 5 messages an hour. |
+| **Sends pictures and files** | A picture or a file from the conversation (one the Selu generated, one the person attached, one another skill handed over), with an optional text, under the rules of a text: the same chats, the same question, the same limit an hour. JPEG is sent as it is; PNG, WebP and GIF are turned into JPEG (see-through parts on white, of an animation the first frame); anything else, and any picture on request, goes out unchanged as a file. At most 16 MB. No voice messages, videos or stickers are made. |
 | **Deletes** | A message the skill itself sent, for everyone, for about two days (asks every time, and can never be switched to "just do it"). The same delete is the Undo of a sent message under "What I did"; a tap there is the person's own word and deletes without a question. |
 | **Never does** | Start a chat, post a status, forward, delete other people's messages, join a group, mark anything read, show typing, appear online. |
 
@@ -33,6 +34,7 @@ capabilities/whatsapp/container/       the image (Go)
   internal/rules    the decisions, as plain functions
   internal/session  one person's link as the tools see it
   internal/store    the encrypted store
+  internal/media    a file made ready: picture or file, JPEG conversion, preview
   internal/link     the link as an interface; linktest is its stand-in
   internal/wa       the link on whatsmeow, the only package that knows the library
 ```
@@ -49,6 +51,9 @@ All in `internal/config/config.go`, each overridable with an environment variabl
 | Replayed messages older than this are not news | 24 h | `WA_REPORT_MAX_AGE_H` |
 | Messages sent per hour | 5 | `WA_SEND_LIMIT_PER_HOUR` |
 | Undo offered for | 48 h | `WA_REVOKE_WINDOW_H` |
+| Largest picture or file sent | 16 MB | `WA_MAX_FILE_MB` |
+| Longest text with a picture or file | 1024 characters | `WA_MAX_CAPTION_LEN` |
+| Memory a picture may take while it is turned into JPEG | 48 MB (12 megapixels) | `WA_MAX_PICTURE_DECODE_MB` |
 | A pairing code is good for | 160 s | `WA_PAIR_CODE_TTL_S` |
 | The connect step waits for a code from WhatsApp for | 22 s | `WA_PAIR_WAIT_S` |
 | Name under Linked devices | `Chrome (Linux)` | `WA_DEVICE_NAME` |
@@ -68,6 +73,7 @@ If the device name changes, change it in the notice in `i18n/*.yaml` too; a test
 | **Linking** | `connect.tool: link_account`, which the model never sees. `start` shows the notice and the field for the phone number (or is done at once if the link is still there). `submit` of the number checks it and shows it back in its international form (`+49 171 2345678`), with what was changed in it; WhatsApp is not contacted. The server has no step that only asks yes or no, so the number shown back is an `input` step with one field that is not required: `submit` with it empty is the yes and asks WhatsApp for a pairing code, a number typed into it is shown back in turn. `poll` never contacts WhatsApp and answers the same step while nothing changed; `refresh` gets another code. The code is shown as the 8 characters to type, without a dash. A code that ended unused is not left on the screen: the step becomes the number shown back again, saying whether anything came from the phone for that code (see "When WhatsApp says it didn't work"), and going on with it gets the next code; `cancel` gives up a link that is not made; `disconnect` removes the linked device at WhatsApp before the server wipes the store. A code that ran out closes its login connection by itself, and the attempt is forgotten after 20 minutes. A step that failed carries `reason_code`, the stable word for why, for the server's log. |
 | **Link gone** | Every tool and every listener stream answers with the reserved key `needs_connecting` (reason, a sentence in English and German, and `until` while a temporary ban runs). The server then stops calling and shows one card. |
 | **Asking** | Both send tools declare `draft` (the text can be changed, what it answers is shown) and `recipient` (`chat_id`, `chat_name`). Direct chats can earn "just do it" per contact. The group tool is `destructive`, rules out every recipient (`never: ["*"]`) and says `recipient.never: true` in each result. `delete_sent_message` declares `recipient` too, with the message as key and `never: ["*"]`: it asks every time, earns nothing, and an allowance for sending to a contact does not reach it (allowances are kept per tool and key). |
+| **Files** | `send_file` and `send_group_file` take the file as `attachments: [{artifact_id}]`, the server's own way of handing a file of the conversation to a skill (the mail skills use it too): after the person's yes the server sends the bytes with `UploadInputArtifact` and puts `capability_artifact_id` in the place of the id. The file waits in memory for its call (at most two, at most ten minutes), is never written to the store, and is sent once. Both tools declare `draft` and `recipient` like the text tools, and the group one is `destructive` with `never: ["*"]`; "just do it" is kept per tool, so a contact whose texts are just sent is asked about for a picture until that was earned too. The question shows the tool's name ("Send a picture or file on WhatsApp"), the Selu's sentence and, when a text goes with it, the chat's name and the text; it does not show the picture itself, and without a text the chat's name is only in the Selu's sentence and under the details. A server from before files were handed over passes `artifact_id` on untouched; the tool then fails with `selu_too_old` and says that Selu has to be updated. The server keeps a file of the conversation in memory for six hours and loses it when it restarts; after that it fails the call itself, before the skill is asked. A file larger than the limit is refused by the tool (`file_too_large`), not by the hand-over, because only a tool's own words reach the person. |
 | **Listeners** | Three, one per kind, because a listener emits one kind. They share the person's container and count once against the Selu's ceiling. |
 
 Since the server asks for every tool that declares `recipient` whatever is set (independence level, a policy of Allow by the person or the administrator), none of the three can be switched to run unasked; the policy screen offers only "Ask me first" and "Block" for them. An Undo the person taps is not a model's call: the server runs the tool the send result named without a policy check.
@@ -178,7 +184,9 @@ Only a first real link will tell:
 - how much memory the history sync needs against the 192 MB limit;
 - whether names of contacts and groups arrive as the skill expects, and what a `@lid` chat looks like in practice;
 - what WhatsApp really sends when the device is removed on the phone, and whether "removed at WhatsApp" works on disconnect;
-- whether error 463 appears for a reply into a chat where the other side wrote first.
+- whether error 463 appears for a reply into a chat where the other side wrote first;
+- whether a picture or a file arrives: sending one was built against the library's interface and the stand-in and never tried against WhatsApp (the upload goes to the host WhatsApp names, expected under `*.whatsapp.net`; whether WhatsApp shows the preview and takes the JPEG as made here is seen on the first real send);
+- how much memory a 16 MB file needs against the 192 MB limit: it is held about three times while it is encrypted.
 
 ## The library
 

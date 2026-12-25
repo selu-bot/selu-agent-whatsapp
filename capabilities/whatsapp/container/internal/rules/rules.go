@@ -176,14 +176,32 @@ func ParseRef(ref string) (chat, id string, ok bool) {
 const (
 	ToolSendDirect = "send_message"
 	ToolSendGroup  = "send_group_message"
+	// The same two for a picture or a file: the same rules, with a text
+	// that is optional.
+	ToolSendFileDirect = "send_file"
+	ToolSendFileGroup  = "send_group_file"
 )
+
+// SendsFile reports whether a tool sends a picture or a file.
+func SendsFile(tool string) bool { return tool == ToolSendFileDirect || tool == ToolSendFileGroup }
+
+// textToolFor names the text tool for the same kind of chat.
+func textToolFor(tool string) string {
+	switch tool {
+	case ToolSendFileDirect:
+		return ToolSendDirect
+	case ToolSendFileGroup:
+		return ToolSendGroup
+	}
+	return tool
+}
 
 // SendRequest is what a send tool was asked to do.
 type SendRequest struct {
-	Tool    string // ToolSendDirect or ToolSendGroup
+	Tool    string // one of the four send tools
 	ChatID  string
 	ReplyTo string // Ref of the message this answers, optional
-	Text    string
+	Text    string // the text, or the caption of a file
 }
 
 // SendFacts is what is known when a send tool is called.
@@ -218,11 +236,18 @@ type SendFacts struct {
 //  6. a handful of messages per hour.
 func CheckSend(req SendRequest, f SendFacts, cfg config.Config) (string, *contract.Failure) {
 	text := strings.TrimSpace(req.Text)
-	if text == "" {
-		return "", contract.Fail("empty_text", "There is no text to send.")
-	}
-	if len([]rune(text)) > cfg.MaxTextLen {
-		return "", contract.Fail("text_too_long", "The text is longer than %d characters.", cfg.MaxTextLen)
+	if SendsFile(req.Tool) {
+		// A picture or a file may go without a word.
+		if len([]rune(text)) > cfg.MaxCaptionLen {
+			return "", contract.Fail("text_too_long", "The text sent with a picture or a file can be at most %d characters. Nothing was sent.", cfg.MaxCaptionLen)
+		}
+	} else {
+		if text == "" {
+			return "", contract.Fail("empty_text", "There is no text to send.")
+		}
+		if len([]rune(text)) > cfg.MaxTextLen {
+			return "", contract.Fail("text_too_long", "The text is longer than %d characters.", cfg.MaxTextLen)
+		}
 	}
 	chat := strings.TrimSpace(req.ChatID)
 	if chat == "" {
@@ -252,17 +277,21 @@ func CheckSend(req SendRequest, f SendFacts, cfg config.Config) (string, *contra
 	default:
 		return "", contract.Fail("unknown_chat", "chat_id is not a chat this skill can write to. Use find_chat or list_chats to get the id.")
 	}
-	switch req.Tool {
+	direct, group := ToolSendDirect, ToolSendGroup
+	if SendsFile(req.Tool) {
+		direct, group = ToolSendFileDirect, ToolSendFileGroup
+	}
+	switch textToolFor(req.Tool) {
 	case ToolSendDirect:
 		if kind != link.Direct {
-			return "", contract.Fail("not_a_direct_chat", "%s only writes into direct chats. For a group use %s, which always asks first.", ToolSendDirect, ToolSendGroup)
+			return "", contract.Fail("not_a_direct_chat", "%s only writes into direct chats. For a group use %s, which always asks first.", direct, group)
 		}
 		if !f.OtherHasWritten {
 			return "", contract.Fail("never_first", "This skill never starts a chat: the other person has not written in this chat yet.")
 		}
 	case ToolSendGroup:
 		if kind != link.Group {
-			return "", contract.Fail("not_a_group", "%s only writes into groups. For a direct chat use %s.", ToolSendGroup, ToolSendDirect)
+			return "", contract.Fail("not_a_group", "%s only writes into groups. For a direct chat use %s.", group, direct)
 		}
 		switch {
 		case !f.GroupKnown:
@@ -302,6 +331,8 @@ func SendFailure(err *link.Error) (f *contract.Failure, maybeSent bool) {
 		return contract.Fail("whatsapp_unreachable", "WhatsApp could not be reached. Nothing was sent. Try again later."), false
 	case link.ErrGroupUnreachable:
 		return contract.Fail("group_unknown", "WhatsApp could not be asked about this group right now, so nothing was sent."), false
+	case link.ErrUploadFailed:
+		return contract.Fail("upload_failed", "The file could not be handed to WhatsApp. Nothing was sent. Try again later."), false
 	}
 	return contract.Fail("whatsapp_refused", "WhatsApp refused the message (%s). Nothing was sent.", err.Detail), false
 }

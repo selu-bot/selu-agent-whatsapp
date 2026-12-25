@@ -540,6 +540,43 @@ func TestLibraryTablesLiveInTheEncryptedStore(t *testing.T) {
 // What the skill must never do, it has no code for.  This reads the
 // skill's own source and fails if a library call for one of those things
 // appears anywhere outside the tests.
+// The message that points to an uploaded file carries what the other side
+// needs to fetch and open it, and nothing that marks it as forwarded.
+func TestFileMessage(t *testing.T) {
+	up := whatsmeow.UploadResponse{URL: "https://mmg.whatsapp.net/x", DirectPath: "/v/x", MediaKey: []byte{1}, FileEncSHA256: []byte{2}, FileSHA256: []byte{3}, FileLength: 1234}
+	pic := fileMessage(link.File{Kind: link.FilePicture, MimeType: "image/jpeg", Name: "a.jpg", Caption: "Schau mal", Width: 640, Height: 480, Thumbnail: []byte{9}}, up, nil)
+	im := pic.GetImageMessage()
+	if im == nil || pic.GetDocumentMessage() != nil || pic.GetConversation() != "" {
+		t.Fatalf("a picture: %v", pic)
+	}
+	if im.GetCaption() != "Schau mal" || im.GetMimetype() != "image/jpeg" || im.GetURL() != up.URL || im.GetDirectPath() != up.DirectPath ||
+		!bytes.Equal(im.GetMediaKey(), up.MediaKey) || !bytes.Equal(im.GetFileEncSHA256(), up.FileEncSHA256) || !bytes.Equal(im.GetFileSHA256(), up.FileSHA256) ||
+		im.GetFileLength() != 1234 || im.GetWidth() != 640 || im.GetHeight() != 480 || !bytes.Equal(im.GetJPEGThumbnail(), []byte{9}) {
+		t.Errorf("picture message: %v", im)
+	}
+	if im.GetViewOnce() || im.GetContextInfo() != nil {
+		t.Errorf("picture message: view once %v, context %v", im.GetViewOnce(), im.GetContextInfo())
+	}
+	bare := fileMessage(link.File{Kind: link.FilePicture, MimeType: "image/jpeg"}, up, nil).GetImageMessage()
+	if bare.Caption != nil || bare.Width != nil {
+		t.Errorf("a picture alone: caption %v, width %v", bare.Caption, bare.Width)
+	}
+
+	doc := fileMessage(link.File{Kind: link.FileDocument, MimeType: "application/pdf", Name: "Rechnung.pdf"}, up,
+		&link.Quote{ID: "3EB0AAAA", Sender: anna.String(), Text: "Schickst du sie?"})
+	dm := doc.GetDocumentMessage()
+	if dm == nil || doc.GetImageMessage() != nil {
+		t.Fatalf("a file: %v", doc)
+	}
+	if dm.GetFileName() != "Rechnung.pdf" || dm.GetMimetype() != "application/pdf" || dm.GetFileLength() != 1234 || dm.GetURL() != up.URL || dm.Caption != nil {
+		t.Errorf("file message: %v", dm)
+	}
+	ci := dm.GetContextInfo()
+	if ci.GetStanzaID() != "3EB0AAAA" || ci.GetParticipant() != anna.String() || ci.GetQuotedMessage().GetConversation() != "Schickst du sie?" {
+		t.Errorf("reply: %v", ci)
+	}
+}
+
 func TestNeverList(t *testing.T) {
 	forbidden := map[string]string{
 		`\.MarkRead\(`:                "marks messages as read",
@@ -552,7 +589,8 @@ func TestNeverList(t *testing.T) {
 		`\.LeaveGroup\(`:              "leaves a group",
 		`\.UpdateGroupParticipants\(`: "changes a group",
 		`IsForwarded|ForwardingScore`: "forwards a message",
-		`\.Upload\(|\.Download\(`:     "sends or fetches media",
+		`\.Download\w*\(`:             "fetches media",
+		`\.UploadNewsletter`:          "uploads into a channel",
 		`\.BuildReaction\(`:           "reacts to a message",
 		`\.BuildEdit\(`:               "edits a message",
 		`\.BuildPollVote\(`:           "votes in a poll",

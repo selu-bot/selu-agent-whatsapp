@@ -1,9 +1,13 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/jpeg"
+	"image/png"
 	"log"
 	"os"
 	"path/filepath"
@@ -2100,5 +2104,182 @@ func TestReadTools(t *testing.T) {
 	list, err = w.s.ListChats(ctx, 10)
 	if err != nil || list["up_to_date"] != false {
 		t.Errorf("offline list: %v %v", list["up_to_date"], err)
+	}
+}
+
+// ------------------------------------------------------- pictures and files
+
+// pngPicture is a small PNG, as image generation makes one.
+func pngPicture(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 40, 30))
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = 10, 100, 200, 255
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func TestAPictureIsSentUnderTheRulesOfAText(t *testing.T) {
+	w := newWorld(t)
+	w.online()
+	fromAnna := rules.Ref(anna, w.in(anna, anna, "Schickst du mir das Bild?"))
+	w.in(family, anna, "Hallo zusammen")
+	pic := FileArgs{Data: pngPicture(t), Filename: "generated-image.png", MimeType: "image/png"}
+
+	res, err := w.s.SendFile(ctx, rules.ToolSendFileDirect, SendArgs{ChatID: anna, Text: " Hier ist es ", ReplyTo: fromAnna, Quote: true}, pic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := w.fake.Files
+	if len(files) != 1 || len(w.fake.Sent) != 0 {
+		t.Fatalf("%d files and %d texts were sent", len(files), len(w.fake.Sent))
+	}
+	got := files[0]
+	if got.Chat != anna || got.File.Kind != link.FilePicture || got.File.MimeType != "image/jpeg" || got.File.Caption != "Hier ist es" ||
+		got.File.Width != 40 || got.File.Height != 30 || len(got.File.Thumbnail) == 0 {
+		t.Errorf("sent: chat %s, %s %s, caption %q, %d × %d", got.Chat, got.File.Kind, got.File.MimeType, got.File.Caption, got.File.Width, got.File.Height)
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(got.File.Data)); err != nil {
+		t.Errorf("what was sent is no JPEG: %v", err)
+	}
+	if got.Quote == nil || got.Quote.Text != "Schickst du mir das Bild?" {
+		t.Errorf("quote: %+v", got.Quote)
+	}
+	// The result: what a text's result has, and how the file went out.
+	info, _ := res["file"].(map[string]any)
+	if res["sent"] != true || res["sent_to"] != "Anna" || res["text"] != "Hier ist es" || info["sent_as"] != "picture" ||
+		info["converted_from"] != "image/png" || info["mime_type"] != "image/jpeg" || info["name"] != "generated-image.jpg" {
+		t.Errorf("result: %v", res)
+	}
+	if r := res["recipient"].(contract.Recipient); r.Never || r.Name != "Anna" {
+		t.Errorf("recipient: %+v", r)
+	}
+	// It can be taken back like a text, and shows in the chat as a picture.
+	ref := res["message"].(string)
+	undo := res["undo"].(map[string]any)
+	if undo["tool"] != "delete_sent_message" || undo["args"].(map[string]any)["message"] != ref {
+		t.Errorf("undo: %v", undo)
+	}
+	chat, err := w.s.ReadChat(ctx, anna, 10, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := chat["messages"].([]map[string]any)
+	if last := msgs[len(msgs)-1]; last["media"] != "image" || last["from_me"] != true || last["text"] != "Hier ist es" {
+		t.Errorf("in the chat: %v", last)
+	}
+	if _, err := w.s.DeleteSent(ctx, ref); err != nil || len(w.fake.Revoked) != 1 {
+		t.Errorf("taking it back: %v, %v", err, w.fake.Revoked)
+	}
+
+	// Without a text, into a group: asked about at WhatsApp, and never
+	// "just do it".
+	res, err = w.s.SendFile(ctx, rules.ToolSendFileGroup, SendArgs{ChatID: family}, pic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := res["recipient"].(contract.Recipient); !r.Never || r.Name != "Family" {
+		t.Errorf("recipient of a group: %+v", r)
+	}
+	if last := w.fake.Files[len(w.fake.Files)-1]; last.Chat != family || last.File.Caption != "" || res["text"] != "" {
+		t.Errorf("into the group: %s, caption %q", last.Chat, last.File.Caption)
+	}
+	if w.fake.Stats().GroupLookups == 0 {
+		t.Error("membership was not checked at WhatsApp")
+	}
+	chat, _ = w.s.ReadChat(ctx, family, 10, "")
+	msgs = chat["messages"].([]map[string]any)
+	if last := msgs[len(msgs)-1]; last["text"] != "[image]" {
+		t.Errorf("a picture alone in the chat: %v", last)
+	}
+
+	// A PDF goes out as a file, unchanged.
+	pdf := []byte("%PDF-1.7\n%%EOF\n")
+	res, err = w.s.SendFile(ctx, rules.ToolSendFileDirect, SendArgs{ChatID: anna}, FileArgs{Data: pdf, Filename: "Rechnung.pdf", MimeType: "application/pdf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := w.fake.Files[len(w.fake.Files)-1]
+	if last.File.Kind != link.FileDocument || !bytes.Equal(last.File.Data, pdf) || last.File.Name != "Rechnung.pdf" || res["file"].(map[string]any)["sent_as"] != "file" {
+		t.Errorf("a PDF: %s %q", last.File.Kind, last.File.Name)
+	}
+	// And a picture too, when that is asked for.
+	asFile := pic
+	asFile.AsDocument = true
+	if _, err = w.s.SendFile(ctx, rules.ToolSendFileDirect, SendArgs{ChatID: anna}, asFile); err != nil {
+		t.Fatal(err)
+	}
+	if last := w.fake.Files[len(w.fake.Files)-1]; last.File.Kind != link.FileDocument || last.File.MimeType != "image/png" || !bytes.Equal(last.File.Data, pic.Data) {
+		t.Errorf("a picture as a file: %s %s", last.File.Kind, last.File.MimeType)
+	}
+}
+
+func TestAPictureIsRefusedWhereATextIs(t *testing.T) {
+	w := newWorld(t)
+	w.online()
+	w.in(anna, anna, "Hallo")
+	w.in(family, anna, "Hallo zusammen")
+	pic := FileArgs{Data: pngPicture(t), Filename: "a.png"}
+	for _, c := range []struct {
+		name string
+		tool string
+		a    SendArgs
+		f    FileArgs
+		want string
+	}{
+		{"never starts a chat", rules.ToolSendFileDirect, SendArgs{ChatID: bert}, pic, "never_first"},
+		{"never a status", rules.ToolSendFileDirect, SendArgs{ChatID: "status@broadcast"}, pic, "never_status"},
+		{"the direct tool into a group", rules.ToolSendFileDirect, SendArgs{ChatID: family}, pic, "not_a_direct_chat"},
+		{"the group tool into a direct chat", rules.ToolSendFileGroup, SendArgs{ChatID: anna}, pic, "not_a_group"},
+		{"a reply into another chat", rules.ToolSendFileGroup, SendArgs{ChatID: family, ReplyTo: rules.Ref(anna, "IN01")}, pic, "other_chat"},
+		{"a text tool with a file", rules.ToolSendDirect, SendArgs{ChatID: anna, Text: "x"}, pic, "unknown_tool"},
+		{"an empty file", rules.ToolSendFileDirect, SendArgs{ChatID: anna}, FileArgs{Filename: "a.png"}, "file_empty"},
+		{"a file that is too large", rules.ToolSendFileDirect, SendArgs{ChatID: anna}, FileArgs{Data: make([]byte, w.cfg.MaxFileBytes+1), Filename: "a.bin"}, "file_too_large"},
+		{"a text that is too long", rules.ToolSendFileDirect, SendArgs{ChatID: anna, Text: strings.Repeat("x", 1025)}, pic, "text_too_long"},
+	} {
+		if _, err := w.s.SendFile(ctx, c.tool, c.a, c.f); failCode(err) != c.want {
+			t.Errorf("%s: %v, want %s", c.name, err, c.want)
+		}
+	}
+	if _, err := w.s.Send(ctx, rules.ToolSendFileDirect, SendArgs{ChatID: anna, Text: "x"}); failCode(err) != "unknown_tool" {
+		t.Errorf("a file tool without a file: %v", err)
+	}
+	if len(w.fake.Files)+len(w.fake.Sent) != 0 || w.fake.Stats().Connects != 0 {
+		t.Errorf("something was sent or WhatsApp was asked: %d files, %d texts", len(w.fake.Files), len(w.fake.Sent))
+	}
+
+	// A file that did not get to WhatsApp is not a message that may have
+	// gone out: nothing was sent, and it does not count.
+	w.fake.Set(func(f *linktest.Fake) { f.SendErr = &link.Error{Code: link.ErrUploadFailed} })
+	_, err := w.s.SendFile(ctx, rules.ToolSendFileDirect, SendArgs{ChatID: anna}, pic)
+	var f *contract.Failure
+	if !errors.As(err, &f) || f.Code != "upload_failed" || !strings.Contains(f.Message, "Nothing was sent") {
+		t.Errorf("upload failed: %v", err)
+	}
+	if n := w.st.SendsSince(w.clock.now().Add(-time.Hour)); n != 0 {
+		t.Errorf("%d sends were counted", n)
+	}
+	// One that was not confirmed may have: it counts, as a text does.
+	w.fake.Set(func(f *linktest.Fake) { f.SendErr = &link.Error{Code: link.ErrUnknownDelivery} })
+	if _, err := w.s.SendFile(ctx, rules.ToolSendFileDirect, SendArgs{ChatID: anna}, pic); failCode(err) != "unknown_delivery" {
+		t.Errorf("not confirmed: %v", err)
+	}
+	if n := w.st.SendsSince(w.clock.now().Add(-time.Hour)); n != 1 {
+		t.Errorf("%d sends were counted", n)
+	}
+
+	// Pictures and texts share the handful an hour.
+	w.fake.Set(func(f *linktest.Fake) { f.SendErr = nil })
+	for i := 1; i < w.cfg.SendLimitPerHour; i++ {
+		if _, err := w.s.Send(ctx, rules.ToolSendDirect, SendArgs{ChatID: anna, Text: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.s.SendFile(ctx, rules.ToolSendFileDirect, SendArgs{ChatID: anna}, pic); failCode(err) != "send_limit" {
+		t.Errorf("over the limit: %v", err)
 	}
 }

@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"net"
 	"os"
@@ -412,5 +415,242 @@ func TestStreamsEndWhenTheServerStops(t *testing.T) {
 	}
 	if r.fake.Stats().Disconnects == 0 {
 		t.Error("the link was not disconnected")
+	}
+}
+
+// ------------------------------------------------------- pictures and files
+
+// handOver sends a file the way the server does before a call that names
+// it: in chunks, name and type with the first.
+func (r *rig) handOver(filename, mimeType string, data []byte) *pb.UploadInputArtifactResponse {
+	r.t.Helper()
+	stream, err := r.client.UploadInputArtifact(context.Background())
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	const chunk = 256 * 1024
+	for at := 0; at == 0 || at < len(data); at += chunk {
+		c := &pb.UploadInputArtifactChunk{Data: data[at:min(at+chunk, len(data))]}
+		if at == 0 {
+			c.Filename, c.MimeType = filename, mimeType
+		}
+		if err := stream.Send(c); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	resp, err := stream.CloseAndRecv()
+	if err != nil {
+		r.t.Fatalf("handing a file over: gRPC status %v", err)
+	}
+	return resp
+}
+
+// handedOver is the entry of "attachments" as the server rewrites it.
+func handedOver(resp *pb.UploadInputArtifactResponse, filename, mimeType string) []any {
+	return []any{map[string]any{"capability_artifact_id": resp.CapabilityArtifactId, "filename": filename, "mime_type": mimeType, "size_bytes": resp.SizeBytes}}
+}
+
+func pngPicture(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = 220, 40, 40, 255
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// The whole way of a generated picture: the server hands the file over,
+// then calls the tool with what the hand-over answered, and the picture
+// goes to WhatsApp as a JPEG.
+func TestAPictureFromTheConversationOverTheWire(t *testing.T) {
+	r := newRig(t)
+	const family = "120363000000000001@g.us"
+	r.fake.Set(func(f *linktest.Fake) {
+		f.IsConnected = true
+		f.AddressBook[anna] = "Anna"
+		f.Groups[family] = link.GroupFacts{Name: "Family", Member: true}
+	})
+	if _, errText := r.invoke("list_chats", nil, keyA); errText != "" {
+		t.Fatal(errText)
+	}
+	r.fake.Emit(link.EvMessage{Message: link.Message{ID: "IN1", Chat: anna, Kind: link.Direct, Sender: anna, Time: time.Now(), Text: "Zeig mal"}})
+	r.fake.Emit(link.EvMessage{Message: link.Message{ID: "IN2", Chat: family, Kind: link.Group, Sender: anna, Time: time.Now(), Text: "Hallo"}})
+
+	picture := pngPicture(t, 1024, 1024) // more than one chunk would be nicer; a plain picture packs small
+	up := r.handOver("generated-image.png", "image/png", picture)
+	if up.Error != "" || !strings.HasPrefix(up.CapabilityArtifactId, "in-") || up.SizeBytes != uint64(len(picture)) {
+		t.Fatalf("hand-over: %+v", up)
+	}
+	res, errText := r.invoke("send_file", map[string]any{
+		"chat_id": anna, "chat_name": "Anna", "text": "Für dich",
+		"attachments": handedOver(up, "generated-image.png", "image/png"),
+	}, keyA)
+	if errText != "" {
+		t.Fatal(errText)
+	}
+	stats := r.fake.Files
+	if len(stats) != 1 {
+		t.Fatalf("%d files were sent", len(stats))
+	}
+	sent := stats[0]
+	if sent.Chat != anna || sent.File.Kind != link.FilePicture || sent.File.MimeType != "image/jpeg" || sent.File.Caption != "Für dich" || sent.File.Width != 1024 {
+		t.Errorf("sent: %s %s %s %q", sent.Chat, sent.File.Kind, sent.File.MimeType, sent.File.Caption)
+	}
+	if img, err := jpeg.Decode(bytes.NewReader(sent.File.Data)); err != nil || img.Bounds().Dx() != 1024 {
+		t.Errorf("what was sent is not the picture as a JPEG: %v", err)
+	}
+	file, _ := res["file"].(map[string]any)
+	if res["sent"] != true || res["sent_to"] != "Anna" || file["sent_as"] != "picture" || file["converted_from"] != "image/png" {
+		t.Errorf("result: %v", res)
+	}
+	if rec, _ := res["recipient"].(map[string]any); rec["never"] != false || rec["name"] != "Anna" {
+		t.Errorf("recipient: %v", res["recipient"])
+	}
+	if undo, _ := res["undo"].(map[string]any); undo["tool"] != "delete_sent_message" {
+		t.Errorf("undo: %v", res["undo"])
+	}
+
+	// A file is sent once: the same hand-over is not there a second time.
+	if _, errText := r.invoke("send_file", map[string]any{"chat_id": anna, "attachments": handedOver(up, "generated-image.png", "image/png")}, keyA); codeOf(errText) != "file_gone" {
+		t.Errorf("the same file again: %q", errText)
+	}
+
+	// A large file comes in many chunks and arrives whole; into a group it
+	// is never "just do it".
+	big := make([]byte, 3<<20)
+	copy(big, "%PDF-1.7\n")
+	for i := 9; i < len(big); i++ {
+		big[i] = byte(i * 7)
+	}
+	up = r.handOver("Protokoll.pdf", "application/pdf", big)
+	res, errText = r.invoke("send_group_file", map[string]any{"chat_id": family, "chat_name": "Family", "attachments": handedOver(up, "Protokoll.pdf", "application/pdf")}, keyA)
+	if errText != "" {
+		t.Fatal(errText)
+	}
+	last := r.fake.Files[len(r.fake.Files)-1]
+	if last.Chat != family || last.File.Kind != link.FileDocument || last.File.Name != "Protokoll.pdf" || !bytes.Equal(last.File.Data, big) {
+		t.Errorf("a PDF into a group: %s %s %q, same bytes %v", last.Chat, last.File.Kind, last.File.Name, bytes.Equal(last.File.Data, big))
+	}
+	if rec, _ := res["recipient"].(map[string]any); rec["never"] != true {
+		t.Errorf("recipient of a group: %v", res["recipient"])
+	}
+	// Neither went out as a text, and the text tools take no file.
+	if len(r.fake.Sent) != 0 {
+		t.Errorf("texts sent: %v", r.fake.Sent)
+	}
+}
+
+func TestAFileThatCannotBeSentSaysWhy(t *testing.T) {
+	r := newRig(t)
+	r.fake.Set(func(f *linktest.Fake) { f.IsConnected = true; f.AddressBook[anna] = "Anna" })
+	if _, errText := r.invoke("list_chats", nil, keyA); errText != "" {
+		t.Fatal(errText)
+	}
+	r.fake.Emit(link.EvMessage{Message: link.Message{ID: "IN1", Chat: anna, Kind: link.Direct, Sender: anna, Time: time.Now(), Text: "Zeig mal"}})
+	picture := pngPicture(t, 64, 64)
+	send := func(attachments any, more ...string) (string, string) {
+		args := map[string]any{"chat_id": anna, "chat_name": "Anna"}
+		if attachments != nil {
+			args["attachments"] = attachments
+		}
+		for i := 0; i+1 < len(more); i += 2 {
+			args[more[i]] = more[i+1]
+		}
+		_, errText := r.invoke("send_file", args, keyA)
+		_, sentence, _ := strings.Cut(errText, ": ")
+		return codeOf(errText), sentence
+	}
+
+	// A Selu from before files were handed to skills passes the id on as
+	// the model wrote it.  The skill says what has to happen.
+	code, sentence := send([]any{map[string]any{"artifact_id": "0b9d6c1e-5f1e-4a52-9d0c-0d3c1d1f2a77"}})
+	if code != "selu_too_old" || !strings.Contains(sentence, "updated") || !strings.Contains(sentence, "Nothing was sent") {
+		t.Errorf("an older Selu: %s: %s", code, sentence)
+	}
+	// No file named at all, in the ways a model gets it wrong.
+	for name, attachments := range map[string]any{
+		"no attachments":  nil,
+		"an empty list":   []any{},
+		"a bare id":       "0b9d6c1e-5f1e-4a52-9d0c-0d3c1d1f2a77",
+		"an empty entry":  []any{map[string]any{}},
+		"a list of names": []any{"generated-image.png"},
+	} {
+		if code, sentence := send(attachments); code != "file_required" || !strings.Contains(sentence, "artifact_id") {
+			t.Errorf("%s: %s: %s", name, code, sentence)
+		}
+	}
+	// Two files in one call: each is asked about on its own, and neither
+	// stays behind for a later call.
+	a, b := r.handOver("a.png", "image/png", picture), r.handOver("b.png", "image/png", picture)
+	both := append(handedOver(a, "a.png", "image/png"), handedOver(b, "b.png", "image/png")...)
+	if code, _ := send(both); code != "one_file_per_message" {
+		t.Errorf("two files: %s", code)
+	}
+	if code, _ := send(handedOver(a, "a.png", "image/png")); code != "file_gone" {
+		t.Errorf("a file of a refused call was still there: %s", code)
+	}
+	// An id nothing was handed over for.
+	if code, sentence := send([]any{map[string]any{"capability_artifact_id": "in-nothing"}}); code != "file_gone" || !strings.Contains(sentence, "Nothing was sent") {
+		t.Errorf("unknown hand-over: %s: %s", code, sentence)
+	}
+	// Larger than the skill sends: the hand-over itself does not fail, so
+	// that the call can say it in words that reach the person.
+	tooBig := r.handOver("film.bin", "application/octet-stream", make([]byte, config.Default().MaxFileBytes+1))
+	if tooBig.Error != "" || tooBig.CapabilityArtifactId == "" {
+		t.Fatalf("hand-over of a large file: %+v", tooBig)
+	}
+	code, sentence = send(handedOver(tooBig, "film.bin", "application/octet-stream"))
+	if code != "file_too_large" || !strings.Contains(sentence, "16.0 MB") || !strings.Contains(sentence, "at most 16 MB") || !strings.Contains(sentence, "Nothing was sent") {
+		t.Errorf("a file that is too large: %s: %s", code, sentence)
+	}
+	// The rules of a text come first: a chat where nobody wrote.
+	up := r.handOver("a.png", "image/png", picture)
+	_, errText := r.invoke("send_file", map[string]any{"chat_id": "491702222222@s.whatsapp.net", "attachments": handedOver(up, "a.png", "image/png")}, keyA)
+	if codeOf(errText) != "never_first" {
+		t.Errorf("a picture to someone who never wrote: %q", errText)
+	}
+	// A file handed over does not make a text tool send it.
+	up = r.handOver("a.png", "image/png", picture)
+	if _, errText := r.invoke("send_message", map[string]any{"chat_id": anna, "text": "nur Text", "attachments": handedOver(up, "a.png", "image/png")}, keyA); errText != "" {
+		t.Fatal(errText)
+	}
+	if len(r.fake.Files) != 0 || len(r.fake.Sent) != 1 {
+		t.Errorf("%d files and %d texts were sent", len(r.fake.Files), len(r.fake.Sent))
+	}
+	// Only a few files wait at once, and what waits is in memory only.
+	for i := 0; i < 5; i++ {
+		r.handOver("a.png", "image/png", picture)
+	}
+	r.srv.uploads.mu.Lock()
+	waiting := len(r.srv.uploads.files)
+	r.srv.uploads.mu.Unlock()
+	if waiting > uploadsKept {
+		t.Errorf("%d files wait", waiting)
+	}
+	entries, _ := os.ReadDir(r.dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), "in-") || strings.HasSuffix(e.Name(), ".png") {
+			t.Errorf("a file was written to the store: %s", e.Name())
+		}
+	}
+}
+
+func TestAFileDoesNotWaitForever(t *testing.T) {
+	now := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
+	u := uploads{max: 100, now: func() time.Time { return now }}
+	id := u.put(&upload{filename: "a.png", data: []byte("x"), size: 1})
+	entry := []any{map[string]any{"capability_artifact_id": id}}
+	now = now.Add(uploadKept + time.Second)
+	if _, fail := u.take(entry); fail == nil || fail.Code != "file_gone" {
+		t.Errorf("after %v: %v", uploadKept, fail)
+	}
+	id = u.put(&upload{filename: "a.png", data: []byte("x"), size: 1})
+	now = now.Add(uploadKept - time.Second)
+	if f, fail := u.take([]any{map[string]any{"capability_artifact_id": id}}); fail != nil || f.filename != "a.png" {
+		t.Errorf("just before: %v", fail)
 	}
 }
